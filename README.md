@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-[下载 Windows x64 Beta](https://github.com/PlagueWzk/dst-drops/releases/tag/v0.1.0-beta.1)，选择以 `windows-x64.zip` 结尾的附件，解压后双击 **dst-drops.exe**。桌面客户端不需要终端，命令行版 `dst-drops-cli.exe` 可选。
+[下载 Windows x64 Beta](https://github.com/PlagueWzk/dst-drops/releases/tag/v0.1.0-beta.2)，选择以 `windows-x64.zip` 结尾的附件，解压后双击 **dst-drops.exe**。桌面客户端不需要终端，命令行版 `dst-drops-cli.exe` 可选。
 
 发布包已静态链接 WebView2 加载器。电脑仍需安装 Microsoft Edge WebView2 Runtime，并能运行 Windows 自带的 curl.exe。未安装运行时可从 [微软网站](https://developer.microsoft.com/microsoft-edge/webview2/) 获取 Evergreen Runtime。
 

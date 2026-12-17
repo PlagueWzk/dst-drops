@@ -77,10 +77,26 @@ fn report(data: &Value) -> Result<String> {
 }
 
 fn open(url: &str) -> Result<()> {
-    Command::new("explorer.exe")
-        .arg(url)
-        .spawn()
-        .map_err(|_| "无法启动浏览器")?;
+    use windows::{
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        core::{HSTRING, w},
+    };
+    let status = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(url),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = status.0 as isize;
+    if code <= 32 {
+        return Err(format!(
+            "无法通过默认浏览器打开链接（ShellExecuteW 返回 {code}）"
+        ));
+    }
     println!("已请求打开 {url}");
     Ok(())
 }
@@ -221,6 +237,12 @@ pub fn entry(gui: bool) -> ExitCode {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[ignore = "手动检查默认浏览器是否打开其乐预告列表"]
+    fn open_community_in_default_browser() {
+        open(preview::INDEX).unwrap();
+    }
 
     #[test]
     fn distinguishes_preview_from_previous_drop() {
