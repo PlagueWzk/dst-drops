@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "DST Drops 选房与播放计时",
+  "version": "0.2.0",
+  "host_permissions": ["https://api.live.bilibili.com/*"],
+  "background": {"service_worker": "room.js"},
+  "content_scripts": [{
+    "matches": ["https://search.bilibili.com/live*"],
+    "js": ["find.js"],
+    "run_at": "document_idle"
+  }, {
+    "matches": ["https://live.bilibili.com/*"],
+    "js": ["timer.js"],
+    "run_at": "document_start"
+  }]
+}
