@@ -313,8 +313,12 @@ function render(s){
  text('note',bound?'B 站时长未标明期次，达标后请在游戏内核实到账。':b===0?'请先绑定科雷账号，再刷新进度。':b===-1?'请在客户端登录 B 站。符合资格的直播间观看满 5 分钟才开始计时。':s.accountBusy?'正在查询平台累计时长…':'无法查询平台时长，请刷新重试。');
  if(bound&&!current) text('note','B 站未标明累计时长所属期次。新活动开始后，平台会重新计时。');
  updateRooms();
- $('switched').hidden=!s.usingRecommendations;
- if(s.usingRecommendations)text('switched',s.player?.room?'指定房间不可用，已切换至活动推荐房间 '+s.player.room:'指定房间不可用，已改用活动推荐选房。');
+ const reason=s.noProgressRoom?'房间 '+s.noProgressRoom+' 连续挂机 15 分钟，B 站时长未增加':'指定房间不可用';
+ const notice=s.lookingForRoom?'B 站时长 15 分钟未增加，正在查找其他活动推荐房间…':
+  s.waitingForRoom?'B 站时长 15 分钟未增加，暂无其他可用推荐房间。继续播放，5 分钟后重试。':
+  s.usingRecommendations?reason+(s.player?.room?'，已切换至活动推荐房间 '+s.player.room:'，已改用活动推荐选房。'):'';
+ $('switched').hidden=!notice;
+ text('switched',notice);
  $('toggle').disabled=false;
  $('toggle').classList.toggle('stop',s.enabled);
  $('toggle').querySelector('use').setAttribute('href',s.enabled?'#stopIcon':'#startIcon');
@@ -323,7 +327,7 @@ function render(s){
  text('state',!s.enabled?'未开启':!bound?'等待账号':!s.running?(s.retry?'等待重试':s.phase==='Active'||unknown?'核对活动':'等待活动'):!s.player?'正在选房':s.player.stalled?'等待缓冲':s.player.elapsed?'播放中':'正在加载');
  text('local',clock(s.player?.elapsed||0));
  text('room',s.player?.room|| (s.usingRecommendations?'活动推荐':s.ids.length&&s.enabled?'指定 '+s.ids.length+' 个房间':'自动选择'));
- text('hint',!s.enabled?'关闭窗口后在托盘运行，右键托盘图标可退出。':!bound?'需要登录并绑定科雷账号后才能播放。':s.running?'若 15 分钟后平台时长未增加，请换房核对。':'已开启监测，确认活动开始后自动播放。');
+ text('hint',!s.enabled?'关闭窗口后在托盘运行，右键托盘图标可退出。':!bound?'需要登录并绑定科雷账号后才能播放。':s.running?'连续挂机 15 分钟平台时长未增加时自动换房。':'已开启监测，确认活动开始后自动播放。');
  text('error',s.error||s.campaignError||'');$('error').hidden=!$('error').textContent;
  text('sync',busy?'正在同步…':(s.accountAt?'账号查询 '+date(s.accountAt).slice(11)+'  ·  ':'')+(s.next?'下次科雷检查 '+date(s.next).slice(5):''));
  countdown()

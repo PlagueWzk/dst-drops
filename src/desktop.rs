@@ -12,6 +12,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
+    time::{Duration, Instant},
 };
 use webview2_com::{
     CoTaskMemPWSTR, Microsoft::Web::WebView2::Win32::*, WebMessageReceivedEventHandler,
@@ -40,10 +41,67 @@ fn account() -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+const NO_PROGRESS: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Default)]
+struct ProgressWatch {
+    baseline: Option<u64>,
+    deadline: Option<Instant>,
+    last_report: Option<Instant>,
+    searching: Option<Receiver<Option<u64>>>,
+    waiting: bool,
+}
+
+impl ProgressWatch {
+    fn observe(&mut self, at: Instant, playing: bool, seconds: Option<u64>) {
+        if !playing || seconds.is_none() {
+            *self = Self::default();
+            return;
+        }
+        // 休眠期间没有播放器报告，不能把这段时间计入连续挂机。
+        if self.baseline != seconds
+            || self
+                .last_report
+                .is_none_or(|last| at.duration_since(last) > Duration::from_secs(10))
+        {
+            *self = Self {
+                baseline: seconds,
+                deadline: Some(at + NO_PROGRESS),
+                ..Self::default()
+            };
+        }
+        self.last_report = Some(at);
+    }
+
+    fn due(&self, at: Instant) -> bool {
+        self.searching.is_none() && self.deadline.is_some_and(|deadline| at >= deadline)
+    }
+
+    fn replacement(&mut self, at: Instant) -> Option<u64> {
+        let result = self.searching.as_ref()?.try_recv().ok()?;
+        self.searching = None;
+        if result.is_none() {
+            self.waiting = true;
+            self.deadline = Some(at + Duration::from_secs(300));
+        }
+        result
+    }
+}
+
+fn other_rooms(mut ids: Vec<String>, current: u64) -> Vec<String> {
+    let current = current.to_string();
+    if let Some(i) = ids.iter().position(|id| id == &current) {
+        ids.rotate_left(i + 1);
+        ids.retain(|id| id != &current);
+    }
+    ids
+}
+
 struct Playback {
     child: Player,
     reports: Receiver<Value>,
     latest: Value,
+    watch: ProgressWatch,
 }
 
 impl Playback {
@@ -68,6 +126,7 @@ impl Playback {
             child,
             reports,
             latest: Value::Null,
+            watch: ProgressWatch::default(),
         })
     }
 }
@@ -117,6 +176,7 @@ struct Dashboard {
     campaign_busy: bool,
     campaign_error: Option<String>,
     account_busy: bool,
+    account_requested: Option<Instant>,
     account: Option<Value>,
     account_at: i64,
     login: Option<Child>,
@@ -134,6 +194,8 @@ struct Dashboard {
     report: String,
     switching: Option<Receiver<(Vec<String>, Option<u64>)>>,
     using_recommendations: bool,
+    no_progress_room: Option<u64>,
+    next_room: Option<u64>,
     playback: Option<Playback>,
     retry: i64,
     error: Option<String>,
@@ -173,6 +235,8 @@ impl Dashboard {
     }
 
     fn apply_selection(&mut self, ids: Vec<String>, room: Option<u64>) {
+        self.no_progress_room = None;
+        self.next_room = None;
         if room.is_none() || self.current_room() != room {
             self.playback = None;
         }
@@ -259,6 +323,8 @@ impl Dashboard {
                 self.schedule.verified = None;
             }
             "stop" => {
+                self.no_progress_room = None;
+                self.next_room = None;
                 self.switching = None;
                 self.enabled = false;
                 self.using_recommendations = false;
@@ -366,8 +432,15 @@ impl Dashboard {
                 let _ = tx.send(Event::Klei(at, scheduler::load()));
             });
         }
-        if !self.account_busy && self.login.is_none() && at >= self.account_at + 300 {
+        let check_progress = self.playback.as_ref().is_some_and(|p| {
+            p.watch.due(Instant::now()) && !self.account_requested.is_some_and(|t| p.watch.due(t))
+        });
+        if !self.account_busy
+            && self.login.is_none()
+            && (at >= self.account_at + 300 || check_progress)
+        {
             self.account_busy = true;
+            self.account_requested = Some(Instant::now());
             let tx = tx.clone();
             thread::spawn(move || {
                 let _ = tx.send(Event::Account(account()));
@@ -391,14 +464,27 @@ impl Dashboard {
             match p.child.0.try_wait() {
                 Ok(None) => {
                     if let Some(latest) = p.reports.try_iter().last() {
+                        let playing = latest["elapsed"].as_u64().unwrap_or(0) > 0
+                            && latest["stalled"] == false;
+                        p.watch.observe(
+                            Instant::now(),
+                            playing,
+                            self.account.as_ref().and_then(|v| v["seconds"].as_u64()),
+                        );
                         p.latest = latest;
+                        if self.switching.is_none() && !self.account_busy {
+                            self.check_progress();
+                        }
                     }
                 }
                 Ok(Some(exit)) => self.player_exited(exit.code(), at),
                 Err(_) => self.player_exited(None, at),
             }
         } else if at >= self.retry {
-            let ids = if self.using_recommendations {
+            let next = self.next_room.take().map(|id| [id.to_string()]);
+            let ids = if let Some(ref ids) = next {
+                &ids[..]
+            } else if self.using_recommendations {
                 &[][..]
             } else {
                 &self.ids
@@ -410,6 +496,36 @@ impl Dashboard {
                     self.retry = at + 60;
                 }
             }
+        }
+    }
+
+    fn check_progress(&mut self) {
+        let Some(room) = self.current_room() else {
+            return;
+        };
+        let Some(player) = &mut self.playback else {
+            return;
+        };
+        let watch = &mut player.watch;
+        // 只采用到达期限后才发起的查询，不能用上一次轮询的缓存触发切换。
+        if self.account_requested.is_some_and(|t| watch.due(t)) {
+            let (tx, rx) = mpsc::channel();
+            watch.searching = Some(rx);
+            watch.waiting = false;
+            thread::spawn(move || {
+                let next = crate::recommendations()
+                    .ok()
+                    .and_then(|ids| crate::select(&other_rooms(ids, room)).ok().flatten())
+                    .filter(|id| *id != room);
+                let _ = tx.send(next);
+            });
+        }
+        if let Some(next) = watch.replacement(Instant::now()) {
+            self.no_progress_room = Some(room);
+            self.next_room = Some(next);
+            self.using_recommendations = true;
+            self.playback = None;
+            self.retry = 0;
         }
     }
 
@@ -440,6 +556,9 @@ impl Dashboard {
             "listing":self.listing.is_some(),"listings":self.listings,"listError":self.list_error,
             "checking":self.checking.is_some(),"checkedInput":self.checked_input,"report":self.report,
             "switching":self.switching.is_some(),"usingRecommendations":self.using_recommendations,
+            "noProgressRoom":self.no_progress_room,
+            "lookingForRoom":self.playback.as_ref().is_some_and(|p|p.watch.searching.is_some()),
+            "waitingForRoom":self.playback.as_ref().is_some_and(|p|p.watch.waiting),
             "running":self.playback.is_some(),"player":self.playback.as_ref().map(|p|&p.latest),
             "retry":self.retry,"error":self.error})
     }
@@ -529,6 +648,60 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn progress_requires_fifteen_minutes_and_a_fresh_query() {
+        let start = Instant::now();
+        let mut watch = ProgressWatch::default();
+        let at = |n| start + Duration::from_secs(n);
+        for i in 0..=900 {
+            watch.observe(at(i), true, Some(0));
+        }
+        assert!(!watch.due(at(899)));
+        assert!(watch.due(at(900)));
+        watch.observe(at(901), true, Some(300));
+        assert!(!watch.due(at(1800)));
+        assert!(watch.due(at(1801)));
+        watch.observe(at(902), true, Some(0));
+        assert!(!watch.due(at(1801)));
+        watch.observe(at(903), true, None);
+        assert!(!watch.due(at(9999)));
+        watch.observe(at(904), true, Some(0));
+        watch.observe(at(905), false, Some(0));
+        assert!(!watch.due(at(9999)));
+        watch.observe(at(906), true, Some(0));
+        watch.observe(at(1906), true, Some(0));
+        assert!(!watch.due(at(1906)));
+    }
+
+    #[test]
+    fn no_alternative_retries_after_five_minutes_unless_progress_resumes() {
+        let at = Instant::now();
+        let mut watch = ProgressWatch::default();
+        watch.observe(at, true, Some(123));
+        let (tx, rx) = mpsc::channel();
+        watch.searching = Some(rx);
+        tx.send(None).unwrap();
+        assert_eq!(watch.replacement(at), None);
+        assert!(watch.waiting);
+        assert!(!watch.due(at + Duration::from_secs(299)));
+        assert!(watch.due(at + Duration::from_secs(300)));
+        watch.observe(at + Duration::from_secs(1), true, Some(124));
+        assert!(!watch.waiting);
+        assert!(!watch.due(at + Duration::from_secs(300)));
+        let (tx, rx) = mpsc::channel();
+        watch.searching = Some(rx);
+        tx.send(Some(42)).unwrap();
+        watch.observe(at + Duration::from_secs(2), true, Some(125));
+        assert_eq!(watch.replacement(at + Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn rotates_recommendations_without_reselecting_current_room() {
+        let rooms = || ["1", "2", "3", "2"].map(String::from).to_vec();
+        assert_eq!(other_rooms(rooms(), 2), ["3", "1"]);
+        assert_eq!(other_rooms(rooms(), 9), rooms());
+        assert!(other_rooms(vec!["2".into()], 2).is_empty());
+    }
     #[test]
     fn room_details_keep_recommended_identity_and_distinguish_unavailable_rooms() {
         let mut row = json!({"id":"42","name":"UP"});
