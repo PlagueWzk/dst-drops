@@ -72,6 +72,45 @@ impl Playback {
     }
 }
 
+enum ListUpdate {
+    Rooms(Result<Vec<Value>>),
+    Detail(usize, Value),
+}
+
+fn load_directory(tx: &Sender<ListUpdate>) -> Result<()> {
+    let data = crate::fetch(crate::ANCHORS)?;
+    let anchors = crate::activity_anchors(&data)?;
+    let rows = anchors.iter().map(|(id, anchor)| {
+        json!({"id":id.to_string(),"name":anchor["nickname"].as_str().unwrap_or("未知主播"),
+               "status":if anchor["live_status"] == 0 || anchor["live_status"] == 2 {"未开播"} else {""}})
+    }).collect();
+    // 先显示活动页的原始顺序，再补标题。关闭弹窗后停止发起新请求。
+    if tx.send(ListUpdate::Rooms(Ok(rows))).is_ok() {
+        for (i, (id, _)) in anchors.into_iter().enumerate() {
+            let data = crate::room_info(id).unwrap_or_default();
+            if tx.send(ListUpdate::Detail(i, data)).is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fill_room_detail(row: &mut Value, data: &Value) {
+    row["title"] = json!(
+        data["data"]["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("暂无标题")
+    );
+    row["status"] = json!(match crate::offline(data) {
+        Ok(true) => "未开播",
+        Ok(false) if data["data"]["area_id"] == 218 => "直播中",
+        Ok(false) if data["data"]["area_id"].is_u64() => "非饥荒分区",
+        _ => "待核实",
+    });
+}
+
 #[derive(Default)]
 struct Dashboard {
     schedule: Schedule,
@@ -87,6 +126,14 @@ struct Dashboard {
     news_at: i64,
     enabled: bool,
     ids: Vec<String>,
+    listing: Option<Receiver<ListUpdate>>,
+    listings: Vec<Value>,
+    list_error: Option<String>,
+    checking: Option<Receiver<String>>,
+    checked_input: String,
+    report: String,
+    switching: Option<Receiver<(Vec<String>, Option<u64>)>>,
+    using_recommendations: bool,
     playback: Option<Playback>,
     retry: i64,
     error: Option<String>,
@@ -103,10 +150,56 @@ fn room_ids(input: &str) -> Result<Vec<String>> {
         .collect()
 }
 
+fn describe_room(id: &str, data: &Value, recommended: Option<&[String]>) -> String {
+    let status = match crate::offline(data) {
+        Ok(true) => "未开播",
+        Ok(false) if data["data"]["area_id"] == 218 => "直播中 · 饥荒",
+        Ok(false) if data["data"]["area_id"].is_u64() => "直播中 · 非饥荒分区",
+        Ok(false) => "直播中 · 分区未知",
+        Err(_) => "查询失败",
+    };
+    let room = data["data"]["room_id"].as_u64().map(|n| n.to_string());
+    let tag = match (recommended, room) {
+        (Some(list), Some(room)) if list.contains(&room) => "活动推荐",
+        (Some(_), Some(_)) => "未列入推荐，资格未知",
+        _ => "资格未知",
+    };
+    format!("{id} · {status} · {tag}")
+}
+
 impl Dashboard {
+    fn current_room(&self) -> Option<u64> {
+        self.playback.as_ref()?.latest["room"].as_u64()
+    }
+
+    fn apply_selection(&mut self, ids: Vec<String>, room: Option<u64>) {
+        if room.is_none() || self.current_room() != room {
+            self.playback = None;
+        }
+        self.using_recommendations = room.is_none();
+        self.ids = ids;
+        self.retry = 0;
+    }
+
     fn click(&mut self, msg: Value) -> Result<()> {
         self.error = None;
+        let input = msg["rooms"].as_str().unwrap_or_default();
         match msg["action"].as_str().unwrap_or_default() {
+            "list" if self.listing.is_none() => {
+                let (tx, rx) = mpsc::channel();
+                self.listing = Some(rx);
+                self.list_error = None;
+                thread::spawn(move || {
+                    if let Err(e) = load_directory(&tx) {
+                        let _ = tx.send(ListUpdate::Rooms(Err(e)));
+                    }
+                });
+            }
+            "closeList" => {
+                self.listing = None;
+                self.listings.clear();
+                self.list_error = None;
+            }
             "refresh" => {
                 self.schedule.next = 0;
                 self.account_at = 0;
@@ -123,15 +216,52 @@ impl Dashboard {
                 );
                 self.account = None;
             }
-            "start" => {
-                self.ids = room_ids(msg["rooms"].as_str().unwrap_or_default())?;
+            "check" if self.checking.is_none() => {
+                self.checked_input = input.to_owned();
+                self.report.clear();
+                let mut ids = room_ids(input)?;
+                if ids.is_empty() {
+                    ids.push(
+                        self.current_room()
+                            .ok_or("请先输入要检测的房间号")?
+                            .to_string(),
+                    );
+                }
+                let (tx, rx) = mpsc::channel();
+                self.checking = Some(rx);
+                thread::spawn(move || {
+                    let list = crate::recommendations().ok();
+                    let lines = ids
+                        .iter()
+                        .map(|id| {
+                            let data = crate::room_info(id.parse().unwrap()).unwrap_or_default();
+                            describe_room(id, &data, list.as_deref())
+                        })
+                        .collect::<Vec<_>>();
+                    let _ = tx.send(lines.join("\n"));
+                });
+            }
+            "select" if self.enabled && self.switching.is_none() && !input.trim().is_empty() => {
+                let ids = room_ids(input).unwrap_or_default();
+                let (tx, rx) = mpsc::channel();
+                self.switching = Some(rx);
+                thread::spawn(move || {
+                    let room = crate::select(&ids).ok().flatten();
+                    let _ = tx.send((ids, room));
+                });
+            }
+            "start" if !self.enabled => {
+                self.ids = room_ids(input).unwrap_or_default();
+                self.using_recommendations = self.ids.is_empty() && !input.trim().is_empty();
                 self.enabled = true;
                 self.retry = 0;
                 self.schedule.next = 0;
                 self.schedule.verified = None;
             }
             "stop" => {
+                self.switching = None;
                 self.enabled = false;
+                self.using_recommendations = false;
                 self.retry = 0;
             }
             "rules" => open(crate::progress::PAGE)?,
@@ -186,8 +316,42 @@ impl Dashboard {
         }
     }
 
+    fn player_exited(&mut self, code: Option<i32>, at: i64) {
+        self.playback = None;
+        if code != Some(0) && !self.ids.is_empty() && !self.using_recommendations {
+            self.using_recommendations = true;
+            self.retry = 0;
+        } else {
+            self.retry = if code == Some(0) { 0 } else { at + 60 };
+        }
+    }
+
     fn tick(&mut self, tx: &Sender<Event>) {
         let at = now();
+        if let Some(rx) = &self.listing {
+            loop {
+                match rx.try_recv() {
+                    Ok(ListUpdate::Rooms(Ok(rows))) => self.listings = rows,
+                    Ok(ListUpdate::Rooms(Err(e))) => self.list_error = Some(e),
+                    Ok(ListUpdate::Detail(i, data)) => {
+                        fill_room_detail(&mut self.listings[i], &data)
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.listing = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = self.checking.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.checking = None;
+            self.report = result;
+        }
+        if let Some((ids, room)) = self.switching.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.switching = None;
+            self.apply_selection(ids, room);
+        }
         if let Some(login) = &mut self.login
             && !matches!(login.try_wait(), Ok(None))
         {
@@ -224,14 +388,22 @@ impl Dashboard {
             self.playback = None;
             self.retry = 0;
         } else if let Some(p) = &mut self.playback {
-            if !matches!(p.child.0.try_wait(), Ok(None)) {
-                self.playback = None;
-                self.retry = at + 60;
-            } else if let Some(latest) = p.reports.try_iter().last() {
-                p.latest = latest;
+            match p.child.0.try_wait() {
+                Ok(None) => {
+                    if let Some(latest) = p.reports.try_iter().last() {
+                        p.latest = latest;
+                    }
+                }
+                Ok(Some(exit)) => self.player_exited(exit.code(), at),
+                Err(_) => self.player_exited(None, at),
             }
         } else if at >= self.retry {
-            match Playback::start(&self.ids) {
+            let ids = if self.using_recommendations {
+                &[][..]
+            } else {
+                &self.ids
+            };
+            match Playback::start(ids) {
                 Ok(p) => self.playback = Some(p),
                 Err(e) => {
                     self.error = Some(e);
@@ -265,6 +437,9 @@ impl Dashboard {
             "login":self.login.is_some(),"steam":notice(Source::Steam),"community":notice(Source::Keylol),
             "steamError":self.steam_error,"communityError":self.community_error,"previewBusy":self.preview_pending>0,
             "enabled":self.enabled,"ids":self.ids,
+            "listing":self.listing.is_some(),"listings":self.listings,"listError":self.list_error,
+            "checking":self.checking.is_some(),"checkedInput":self.checked_input,"report":self.report,
+            "switching":self.switching.is_some(),"usingRecommendations":self.using_recommendations,
             "running":self.playback.is_some(),"player":self.playback.as_ref().map(|p|&p.latest),
             "retry":self.retry,"error":self.error})
     }
@@ -355,6 +530,67 @@ pub fn run(
 mod tests {
     use super::*;
     #[test]
+    fn room_details_keep_recommended_identity_and_distinguish_unavailable_rooms() {
+        let mut row = json!({"id":"42","name":"UP"});
+        fill_room_detail(
+            &mut row,
+            &json!({"code":0,"data":{"title":"直播标题","live_status":1,"area_id":218}}),
+        );
+        assert_eq!(
+            row,
+            json!({"id":"42","name":"UP","status":"直播中","title":"直播标题"})
+        );
+        fill_room_detail(&mut row, &json!({"code":0,"data":{"live_status":0}}));
+        assert_eq!(row["status"], "未开播");
+        fill_room_detail(
+            &mut row,
+            &json!({"code":0,"data":{"live_status":1,"area_id":99}}),
+        );
+        assert_eq!(row["status"], "非饥荒分区");
+        fill_room_detail(&mut row, &Value::Null);
+        assert_eq!(row["status"], "待核实");
+        assert_eq!(row["title"], "暂无标题");
+    }
+    #[test]
+    fn automatic_fallback_and_reselection() {
+        let mut ui = Dashboard::default();
+        ui.click(json!({"action":"select","rooms":"12"})).unwrap();
+        assert!(ui.switching.is_none());
+        ui.click(json!({"action":"start","rooms":"12,34"})).unwrap();
+        ui.player_exited(Some(0), 100);
+        assert!(!ui.using_recommendations);
+        assert_eq!(ui.retry, 0);
+        ui.player_exited(Some(2), 101);
+        assert!(ui.using_recommendations);
+        assert_eq!(ui.retry, 0);
+        ui.player_exited(Some(1), 102);
+        assert_eq!(ui.retry, 162);
+        ui.apply_selection(vec!["56".into()], Some(56));
+        assert!(!ui.using_recommendations);
+        assert_eq!(ui.ids, ["56"]);
+        assert_eq!(ui.retry, 0);
+        ui.apply_selection(vec!["78".into()], None);
+        assert!(ui.using_recommendations);
+        let (_tx, rx) = mpsc::channel();
+        ui.switching = Some(rx);
+        ui.click(json!({"action":"stop"})).unwrap();
+        assert!(!ui.using_recommendations);
+        assert!(ui.switching.is_none());
+    }
+
+    #[test]
+    fn detection_uses_canonical_room_id_and_does_not_infer_ineligibility() {
+        let room = json!({"code":0,"data":{"live_status":1,"room_id":42,"area_id":218}});
+        assert!(describe_room("1", &room, Some(&["42".into()])).contains("活动推荐"));
+        assert!(describe_room("1", &room, Some(&["3".into()])).contains("资格未知"));
+        assert!(describe_room("1", &room, None).contains("直播中"));
+        assert!(
+            describe_room("1", &json!({"code":0,"data":{"live_status":0}}), None)
+                .contains("未开播")
+        );
+        assert!(describe_room("1", &Value::Null, None).contains("查询失败"));
+    }
+    #[test]
     fn active_campaign_requires_current_binding_even_after_success() {
         let at = now();
         let mut ui = Dashboard::default();
@@ -416,13 +652,12 @@ mod tests {
     }
 
     #[test]
-    fn validates_room_choices_before_enabling() {
+    fn invalid_input_uses_recommendations() {
         let mut ui = Dashboard::default();
-        assert!(
-            ui.click(json!({"action":"start","rooms":"12,abc"}))
-                .is_err()
-        );
-        assert!(!ui.enabled);
+        ui.click(json!({"action":"start","rooms":"12,abc"}))
+            .unwrap();
+        assert!(ui.enabled && ui.using_recommendations);
+        ui.click(json!({"action":"stop"})).unwrap();
         ui.click(json!({"action":"start","rooms":"12， 34"}))
             .unwrap();
         assert_eq!(ui.ids, ["12", "34"]);

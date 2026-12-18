@@ -20,7 +20,6 @@ pub enum Mode {
     Desktop,
     Login,
     Progress,
-    Search,
     Room(u64),
 }
 
@@ -253,13 +252,12 @@ fn drive(
     hwnd: HWND,
     ctrl: &ICoreWebView2Controller,
     web: &ICoreWebView2,
-    mut mode: Mode,
+    mode: Mode,
 ) -> Result<()> {
     let url = match mode {
         Mode::Desktop => unreachable!(),
         Mode::Login => "https://passport.bilibili.com/login".to_owned(),
         Mode::Progress => progress::PAGE.to_owned(),
-        Mode::Search => "https://search.bilibili.com/live?keyword=%E9%A5%A5%E8%8D%92".to_owned(),
         Mode::Room(id) => format!("https://live.bilibili.com/{id}"),
     };
     let mut rect = RECT::default();
@@ -296,6 +294,22 @@ fn drive(
         });
     }
     let mut since = Instant::now();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    if scheduled && let Mode::Room(id) = mode {
+        // 房间查询有网络延迟，不能占用 WebView2 的消息线程。
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                if matches!(
+                    super::room_info(id).and_then(|v| super::offline(&v)),
+                    Ok(true)
+                ) {
+                    let _ = ended_tx.send(());
+                    break;
+                }
+            }
+        });
+    }
     let mut previous = None;
     let mut seconds = 0.0;
     let mut hidden = false;
@@ -353,24 +367,11 @@ fn drive(
             Mode::Desktop => unreachable!(),
             Mode::Progress => (),
             Mode::Login => (),
-            Mode::Search => {
-                let value = evaluate(web, include_str!("search.js"))?;
-                let ids: Vec<String> = serde_json::from_value(value)?;
-                if !ids.is_empty() {
-                    let room = super::select(&ids)?;
-                    println!("已选中饥荒分区房间 {room}，等待视频播放");
-                    unsafe {
-                        prepare_room(ctrl, web)?;
-                        web.Navigate(&HSTRING::from(format!("https://live.bilibili.com/{room}")))?;
-                    }
-                    mode = Mode::Room(room);
-                    since = Instant::now();
-                    query_until = since + Duration::from_secs(25);
-                } else if since.elapsed().as_secs() >= 30 {
-                    return Err("未找到房间，请检查登录状态或改用 play 指定房间号".into());
-                }
-            }
             Mode::Room(id) => {
+                if ended_rx.try_recv().is_ok() {
+                    println!("房间 {id} 已下播，重新选房");
+                    break;
+                }
                 let position = evaluate(web, include_str!("play.js"))?.as_f64();
                 let now = Instant::now();
                 if let (Some((old, at)), Some(pos)) = (previous, position) {

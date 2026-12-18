@@ -101,15 +101,33 @@ fn open(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn candidate(data: &Value) -> Result<Option<u64>> {
+const ALL_OFFLINE: u8 = 2;
+
+fn room_info(id: u64) -> Result<Value> {
+    fetch(&format!(
+        "https://api.live.bilibili.com/room/v1/Room/get_info?room_id={id}"
+    ))
+}
+
+fn offline(data: &Value) -> Result<bool> {
     if data["code"] != 0 {
         return Err(format!("B 站接口返回 {}", data["code"]));
     }
-    let room = &data["data"];
-    let status = room["live_status"].as_u64().ok_or("缺少开播状态")?;
-    let area = room["area_id"].as_u64().ok_or("缺少分区")?;
-    if status != 1 || area != 218 {
+    match data["data"]["live_status"].as_u64() {
+        Some(0 | 2) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err("未知开播状态".into()),
+    }
+}
+
+fn candidate(data: &Value) -> Result<Option<u64>> {
+    if offline(data)? {
         return Ok(None);
+    }
+    let room = &data["data"];
+    let area = room["area_id"].as_u64().ok_or("缺少分区")?;
+    if area != 218 {
+        return Err("不在饥荒分区".into());
     }
     Ok(Some(
         room["room_id"]
@@ -119,19 +137,59 @@ fn candidate(data: &Value) -> Result<Option<u64>> {
     ))
 }
 
-fn select(ids: &[String]) -> Result<u64> {
+const ANCHORS: &str = "https://api.live.bilibili.com/activity_php/v1/Famine/recommendAnchors";
+
+fn recommendations() -> Result<Vec<String>> {
+    recommended_rooms(&fetch(ANCHORS)?)
+}
+
+fn activity_anchors(data: &Value) -> Result<Vec<(u64, &Value)>> {
+    if data["code"] != 0 {
+        return Err("B 站活动推荐查询失败".into());
+    }
+    let anchors = data["data"]["anchor_list"]
+        .as_array()
+        .ok_or("活动推荐列表格式异常")?;
+    let mut rows = Vec::new();
+    for anchor in anchors {
+        if let Some(id) = anchor["room_id"].as_u64().filter(|id| *id > 0) {
+            rows.push((id, anchor));
+        }
+    }
+    Ok(rows)
+}
+
+fn recommended_rooms(data: &Value) -> Result<Vec<String>> {
+    let rooms: Vec<_> = activity_anchors(data)?
+        .into_iter()
+        .filter(|(_, anchor)| anchor["live_status"] == 1)
+        .map(|(id, _)| id.to_string())
+        .collect();
+    if rooms.is_empty() {
+        return Err("暂无开播的活动推荐房间，请稍后重试或手动指定房间".into());
+    }
+    Ok(rooms)
+}
+
+fn select(ids: &[String]) -> Result<Option<u64>> {
+    let mut all_offline = !ids.is_empty();
     for id in ids {
         let id = id
             .parse::<u64>()
             .ok()
             .filter(|v| *v > 0)
             .ok_or("请提供正整数房间号")?;
-        let url = format!("https://api.live.bilibili.com/room/v1/Room/get_info?room_id={id}");
-        match fetch(&url).and_then(|data| candidate(&data)) {
-            Ok(Some(room)) => return Ok(room),
-            Ok(None) => eprintln!("{id} 未开播或不在饥荒分区"),
-            Err(e) => eprintln!("{id} 查询失败 · {e}"),
+        match room_info(id).and_then(|data| candidate(&data)) {
+            Ok(Some(room)) => return Ok(Some(room)),
+            Ok(None) => eprintln!("{id} 未开播"),
+            Err(e) => {
+                all_offline = false;
+                eprintln!("{id} · {e}");
+            }
         }
+    }
+    if all_offline {
+        return Ok(None);
     }
     Err(format!(
         "未找到可用房间，请从分区页核实资格后提供房间号\n{AREA}"
@@ -170,7 +228,7 @@ fn menu() -> Result<()> {
     }
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("check");
     match command {
@@ -186,11 +244,17 @@ fn run() -> Result<()> {
         }
         "menu" => menu()?,
         "progress" => player::run(player::Mode::Progress)?,
-        "find" => player::run(player::Mode::Search)?,
+        "find" => {
+            let room = select(&recommendations()?)?.ok_or("推荐房间均已下播")?;
+            println!("已选中 B 站活动推荐房间 {room}，请核对平台累计时长");
+            player::run(player::Mode::Room(room))?;
+        }
         "account" => open("https://accounts.klei.com/account/info")?,
         "details" => open(KLEI)?,
         "pick" | "play" => {
-            let room = select(&args[1..])?;
+            let Some(room) = select(&args[1..])? else {
+                return Ok(ExitCode::from(ALL_OFFLINE));
+            };
             let url = format!("https://live.bilibili.com/{room}");
             println!("正在播饥荒 · {url}（掉落资格需自行核实）");
             if command == "play" {
@@ -201,17 +265,17 @@ fn run() -> Result<()> {
             "dst-drops [menu|check|progress|watch|auto [房间号...]|login [--once]|details|account|area|find|pick 房间号...|play 房间号...]"
         ),
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 pub fn entry(gui: bool) -> ExitCode {
     let desktop = gui && env::args_os().len() == 1;
     match if desktop {
-        player::run(player::Mode::Desktop)
+        player::run(player::Mode::Desktop).map(|_| ExitCode::SUCCESS)
     } else {
         run()
     } {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             if desktop {
                 use windows::{
@@ -270,17 +334,36 @@ mod tests {
     }
 
     #[test]
-    fn only_selects_live_dst_rooms() {
-        for (status, area, expected) in [
-            (1, 218, Some(42)),
-            (2, 218, None),
-            (0, 218, None),
-            (1, 561, None),
+    fn automatic_selection_requires_live_activity_recommendations() {
+        let mut response = json!({"code":0,"data":{"anchor_list":[
+            {"room_id":42,"live_status":0},
+            {"room_id":0,"live_status":1},
+            {"uid":7,"live_status":1},
+            {"room_id":81,"live_status":1},
+            {"room_id":13,"live_status":1}
+        ]}});
+        assert_eq!(recommended_rooms(&response).unwrap(), ["81", "13"]);
+        response["code"] = json!(-352);
+        assert!(recommended_rooms(&response).is_err());
+        for data in [
+            json!({"code":0}),
+            json!({"code":0,"data":{"anchor_list":[]}}),
+            json!({"code":0,"data":{"anchor_list":[{"room_id":42,"live_status":0}]}}),
         ] {
+            assert!(recommended_rooms(&data).is_err());
+        }
+    }
+
+    #[test]
+    fn only_selects_live_dst_rooms() {
+        for (status, area, expected) in [(1, 218, Some(42)), (2, 218, None), (0, 218, None)] {
             let data = json!({"code":0,"data":{"room_id":42,"live_status":status,"area_id":area}});
             assert_eq!(candidate(&data).unwrap(), expected);
         }
         assert!(candidate(&json!({"code":-352})).is_err());
         assert!(candidate(&json!({"code":0})).is_err());
+        assert!(candidate(&json!({"code":0,"data":{"live_status":1,"area_id":561}})).is_err());
+        assert!(offline(&json!({"code":0,"data":{"live_status":9}})).is_err());
+        assert!(offline(&json!({"code":-352,"data":{"live_status":0}})).is_err());
     }
 }

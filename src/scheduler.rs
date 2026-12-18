@@ -266,9 +266,13 @@ pub fn monitor(auto: Option<&[String]>) -> Result<()> {
                 retry = 0;
             } else if let Some(child) = &mut player {
                 if let Some(exit) = child.0.try_wait().map_err(|e| e.to_string())? {
-                    println!("\n播放器退出（{exit}），60 秒后重新选房");
                     player = None;
-                    retry = at + 60;
+                    retry = if exit.success() {
+                        at
+                    } else {
+                        println!("\n播放器退出（{exit}），60 秒后重新选房");
+                        at + 60
+                    };
                 }
             } else if at >= retry {
                 println!("\n正在启动后台播放器");

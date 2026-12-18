@@ -57,6 +57,27 @@ input{background:#fafbf9;width:100%;border:1px solid #d6e0da;border-radius:8px;p
 .primary{width:100%;background:var(--green);color:white;border-radius:9px;min-height:43px;font-size:15px}.primary:hover{color:white;background:#085448}
 .primary.stop{background:#9d4638}.primary.stop:hover{background:#85362d}
 #hint{font-size:13px;color:var(--muted);margin-top:10px}
+.roomTools{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:7px;margin:7px 0 12px}
+.roomTools input{margin:0;min-width:0}
+.roomTools button{padding:0 12px;border:1px solid #c7ded7;color:var(--green);background:#f4faf8;border-radius:8px}
+.roomTools button:disabled{color:#818c88;border-color:#dde4e1;background:#f4f6f5}
+#browse{background:#e5f4ee;color:var(--green);border-radius:6px;padding:4px 10px;font-size:13px}
+#directory{color:var(--ink);width:min(720px,94vw);max-height:88vh;border:0;border-radius:18px;padding:0;box-shadow:0 18px 65px #112e3440}
+#directory::backdrop{background:#0b272966}
+#directory[open]{display:flex;flex-direction:column}
+.dirHead{padding:18px 22px 12px;gap:10px}
+.dirHead h2{margin-right:auto}
+.dirHead button{padding:5px 9px}
+#roomList{overflow:auto;padding:0 22px}
+.listing{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 14px;padding:13px 0;border-top:1px solid var(--line)}
+.listing strong,.listing span{overflow-wrap:anywhere}
+.listing small,#listNote{color:var(--muted);font-size:13px}
+.listing small{margin-left:10px;font-weight:400}
+.listing button{grid-area:1/2/3/3;align-self:center;color:var(--green);min-width:80px}
+.listing button:disabled{opacity:1;color:var(--muted);background:var(--bg)}
+#listNote{background:#f4f8f5;padding:12px 22px;margin:0}
+#switched,#report{color:var(--green);font-size:13px;margin-bottom:10px;white-space:pre-line;overflow-wrap:anywhere}
+#report{max-height:90px;overflow:auto}
 .bottom{font-size:13px;color:var(--muted);margin-top:12px;padding:0 3px;flex-wrap:wrap}
 .sources{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:14px}
 .sources button{font-size:13px;align-items:flex-start;flex-direction:column;gap:3px;background:white;border:1px solid var(--line);border-radius:12px;padding:9px 15px;text-align:left}
@@ -130,13 +151,24 @@ input{background:#fafbf9;width:100%;border:1px solid #d6e0da;border-radius:8px;p
 </section>
 <section class="panel"><div class="section"><h2><svg class="ico"><use href="#monitor"/></svg>自动挂机</h2><span id="state" class="state">未开启</span></div>
 <div class="playbox"><div class="row">直播间<b id="room">自动选择</b></div><div class="row">本次本地播放<b id="local">00:00:00</b></div></div>
-<div class="row"><label for="rooms">指定房间号</label><button class="link" data-action="rooms">资格名单 ↗</button></div>
-<input type="text" id="rooms" placeholder="留空自动选房，多个用逗号分隔" maxlength="180" autocomplete="off" spellcheck="false">
+<div class="row"><label for="rooms">指定房间号</label><button id="browse">活动推荐</button><button class="link" data-action="rooms">资格说明 ↗</button></div>
+<div class="roomTools">
+<input type="text" id="rooms" placeholder="留空自动选房" title="多个房间号用逗号分隔" maxlength="180" autocomplete="off" spellcheck="false">
+<button id="check" data-action="check">检测</button>
+<button id="select" data-action="select" disabled>选择</button>
+</div>
+<div id="report" role="status" hidden></div>
+<div id="switched" role="status" hidden></div>
 <button id="toggle" class="primary" disabled><svg class="ico"><use href="#startIcon"/></svg><span>开启自动挂机</span></button>
 <div id="hint">关闭窗口后在托盘运行，右键托盘图标可退出。</div>
 </section></div>
 <div class="bottom"><span>仅在科雷确认活动开始后自动播放</span><span id="sync">正在同步数据…</span></div>
 </main>
+<dialog id="directory" aria-labelledby="dirTitle">
+ <div class="row dirHead"><h2 id="dirTitle">B 站活动推荐</h2><button class="link" id="reloadList" data-action="list">刷新列表</button><button class="btn" id="closeList">关闭</button></div>
+ <div id="roomList"></div>
+ <p id="listNote" role="status"></p>
+</dialog>
 <script>
 const $=id=>document.getElementById(id);
 const text=(id,v)=>{$(id).textContent=v};
@@ -175,10 +207,66 @@ function countdown(){
  if(state.enabled && state.retry>now)text('hint','未找到可播放的房间，'+(state.retry-now)+' 秒后重试。')
 }
 function send(action){window.chrome.webview.postMessage({action,rooms:$('rooms').value})}
+$('browse').onclick=()=>{
+ $('roomList').replaceChildren();
+ text('listNote','正在获取活动推荐…');
+ $('reloadList').disabled=true;
+ $('directory').showModal();
+ send('list');
+};
+$('closeList').onclick=()=>$('directory').close();
+$('directory').onclose=()=>send('closeList');
+function renderDirectory(s){
+ if(!$('directory').open)return;
+ $('reloadList').disabled=s.listing;
+ const list=$('roomList');
+ while(list.childElementCount>s.listings.length)list.lastElementChild.remove();
+ s.listings.forEach(({id,name,title,status},i)=>{
+  let row=list.children[i];
+  if(!row){
+   row=document.createElement('div');
+   row.className='listing';
+   row.innerHTML='<strong><b></b><small></small></strong><span></span><button class="btn">选择</button>';
+   list.append(row);
+   row.querySelector('button').onclick=()=>{
+    $('rooms').value=row.dataset.id;
+    updateRooms();
+    $('directory').close();
+    if(state.enabled)send('select');
+    else $('rooms').focus();
+   };
+  }
+  row.dataset.id=id;
+  row.querySelector('b').textContent=name;
+  row.querySelector('small').textContent='房间 '+id+(status?' · '+status:'');
+  row.querySelector('span').textContent=title||'正在读取直播标题…';
+  const button=row.querySelector('button'), current=String(s.player?.room)===id;
+  button.disabled=current||s.switching||status==='未开播'||status==='非饥荒分区';
+  button.textContent=current?'当前房间':'选择';
+ });
+ text('listNote',s.listError?'刷新失败 · '+s.listError+(s.listings.length?'，当前显示上次结果':'，请重试'):
+   s.listing?'正在获取活动推荐和直播标题…':!s.listings.length?'暂无推荐房间，可稍后刷新。':
+   s.enabled?'选择后先检查房间，再切换播放。':'选择后会填入房间号，点击「开启自动挂机」开始播放。');
+}
+function updateRooms(){
+ if(!state)return;
+ const input=$('rooms').value;
+ const first=input.split(/[\s,，]+/).find(Boolean);
+ const same=state.player?.room && Number(first)===state.player.room;
+ $('select').disabled=!state.enabled||!first||same||state.switching;
+ $('check').disabled=state.checking;
+ text('check',state.checking?'检测中':'检测');
+ text('select',state.switching?'检查中':'选择');
+ const report=state.checkedInput===input?state.report:'';
+ $('report').hidden=!report;
+ text('report',report);
+}
+$('rooms').addEventListener('input',updateRooms);
 document.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>send(b.dataset.action));
 $('toggle').onclick=()=>send(state.enabled?'stop':'start');
 function render(s){
  state=s;
+ renderDirectory(s);
  const c=s.campaign, b=s.account?.binding, bound=b===1;
  const ended=s.phase==='Ended', unknown=s.phase==='Unknown', busy=s.campaignBusy||s.accountBusy||s.previewBusy;
  text('phase',({Active:'活动进行中',Upcoming:'即将开始',Ended:'上期已结束',Idle:'暂无活动',Unknown:s.campaignBusy?'查询中':'状态未知'})[s.phase]);
@@ -224,8 +312,9 @@ function render(s){
  });
  text('note',bound?'B 站时长未标明期次，达标后请在游戏内核实到账。':b===0?'请先绑定科雷账号，再刷新进度。':b===-1?'请在客户端登录 B 站。符合资格的直播间观看满 5 分钟才开始计时。':s.accountBusy?'正在查询平台累计时长…':'无法查询平台时长，请刷新重试。');
  if(bound&&!current) text('note','B 站未标明累计时长所属期次。新活动开始后，平台会重新计时。');
- $('rooms').disabled=s.enabled;
- if(s.enabled&&!$('rooms').value)$('rooms').value=s.ids.join(', ');
+ updateRooms();
+ $('switched').hidden=!s.usingRecommendations;
+ if(s.usingRecommendations)text('switched',s.player?.room?'指定房间不可用，已切换至活动推荐房间 '+s.player.room:'指定房间不可用，已改用活动推荐选房。');
  $('toggle').disabled=false;
  $('toggle').classList.toggle('stop',s.enabled);
  $('toggle').querySelector('use').setAttribute('href',s.enabled?'#stopIcon':'#startIcon');
@@ -233,8 +322,8 @@ function render(s){
  $('state').classList.toggle('on',s.enabled);
  text('state',!s.enabled?'未开启':!bound?'等待账号':!s.running?(s.retry?'等待重试':s.phase==='Active'||unknown?'核对活动':'等待活动'):!s.player?'正在选房':s.player.stalled?'等待缓冲':s.player.elapsed?'播放中':'正在加载');
  text('local',clock(s.player?.elapsed||0));
- text('room',s.player?.room|| (s.ids.length&&s.enabled?'指定 '+s.ids.length+' 个房间':'自动选择'));
- text('hint',!s.enabled?'关闭窗口后在托盘运行，右键托盘图标可退出。':!bound?'需要登录并绑定科雷账号后才能播放。':s.running?'本地播放时长与平台进度分开计算。':'已开启监测，确认活动开始后自动播放。');
+ text('room',s.player?.room|| (s.usingRecommendations?'活动推荐':s.ids.length&&s.enabled?'指定 '+s.ids.length+' 个房间':'自动选择'));
+ text('hint',!s.enabled?'关闭窗口后在托盘运行，右键托盘图标可退出。':!bound?'需要登录并绑定科雷账号后才能播放。':s.running?'若 15 分钟后平台时长未增加，请换房核对。':'已开启监测，确认活动开始后自动播放。');
  text('error',s.error||s.campaignError||'');$('error').hidden=!$('error').textContent;
  text('sync',busy?'正在同步…':(s.accountAt?'账号查询 '+date(s.accountAt).slice(11)+'  ·  ':'')+(s.next?'下次科雷检查 '+date(s.next).slice(5):''));
  countdown()
