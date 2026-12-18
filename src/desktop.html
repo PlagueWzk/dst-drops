@@ -324,7 +324,7 @@ function render(s){
  $('toggle').querySelector('use').setAttribute('href',s.enabled?'#stopIcon':'#startIcon');
  $('toggle').querySelector('span').textContent=s.enabled?'停止自动挂机':'开启自动挂机';
  $('state').classList.toggle('on',s.enabled);
- text('state',!s.enabled?'未开启':!bound?'等待账号':!s.running?(s.retry?'等待重试':s.phase==='Active'||unknown?'核对活动':'等待活动'):!s.player?'正在选房':s.player.stalled?'等待缓冲':s.player.elapsed?'播放中':'正在加载');
+ text('state',!s.enabled?'未开启':!bound?'等待账号':!s.running?(s.retry?'等待重试':s.phase==='Active'||unknown?'核对活动':'等待活动'):!s.player?'正在选房':s.player.stalled?'等待缓冲':s.player.elapsed?(s.player.compat?'播放中 · 兼容模式':'播放中'):'正在加载');
  text('local',clock(s.player?.elapsed||0));
  text('room',s.player?.room|| (s.usingRecommendations?'活动推荐':s.ids.length&&s.enabled?'指定 '+s.ids.length+' 个房间':'自动选择'));
  text('hint',!s.enabled?'关闭窗口后在托盘运行，右键托盘图标可退出。':!bound?'需要登录并绑定科雷账号后才能播放。':s.running?'连续挂机 15 分钟平台时长未增加时自动换房。':'已开启监测，确认活动开始后自动播放。');
