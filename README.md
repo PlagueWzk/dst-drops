@@ -136,6 +136,33 @@
 - B 站活动页的奖励图片可能过期，程序不读取图片来判断活动。绑定后须在[有活动资格的直播间](https://link.bilibili.com/p/eden/news#/newsDetail?id=1891)观看满 5 分钟才开始计时，多个房间不叠加，每期开始时清零。30、90、180 分钟为页面显示的累计门槛。
 - 时长接口未提供可核对的科雷活动期次。即使显示达标，程序也不会按该值自动停播或判定到账。按页面说明，活动期间还需至少登录一次游戏，符合条件的奖励在达标后 3 个工作日内发放。
 
+## 无浏览器扫码与解码实验
+
+在 Windows 上安装支持 D3D11VA 的 FFmpeg 并将 `ffmpeg.exe` 加入 PATH 后，可单独构建原生实验程序。它使用系统 `curl.exe` 和公开的 B 站接口，不依赖 WebView2，不读取已有登录状态。
+
+```powershell
+$env:CARGO_HOME = "$PWD\.cargo-home"
+cargo build --release --locked -p dst-drops-bili
+.\target\release\dst-drops-native.exe auto 30
+.\target\release\dst-drops-native.exe --login auto 920
+```
+
+默认匿名解码。将 auto 换成数字房间号可指定直播间，末尾参数是测试视频时长（1～1800 秒）。程序读取 HLS fMP4/AVC 直播流并解码视频帧，不显示画面、不保存媒体。
+
+加上 `--login` 后，用哔哩哔哩 App 扫描本机 Windows PowerShell / WinForms 窗口中的二维码并确认。扫码窗口约 3 分钟后过期，关闭可取消。登录仅在本次运行中有效。程序检查科雷绑定状态，用同一会话查询播放信息和活动进度，不向媒体 CDN 发送登录 Cookie。
+
+测试时请暂停同账号的其他直播。程序在解码前、每 5 分钟及结束时读取 B 站活动累计秒数。增量为相对本次基线的差值，可能受平台结算延迟影响。解码成功不能证明平台计时或奖励到账。需要掉落时请继续使用桌面客户端。
+
+同一已领完奖励的账号在活动推荐房间 21167793 的对照结果如下。
+
+| 播放方式 | 本地播放 | B 站活动累计 |
+| --- | --- | --- |
+| 扫码登录后直接解码 | 920 秒，27,804 帧 | 255 → 255 分钟 |
+| 官方直播页，两次保留直播统计连接 | 各约 6 分钟 | 255 → 260 → 265 分钟 |
+| 官方直播页，临时过滤直播统计域名 | 360 秒 | 265 → 265 分钟 |
+
+恢复网络请求后单独查询仍为 265 分钟。这组结果支持直播间统计服务参与计时，无法确定服务端完整判定条件。过滤覆盖整个统计域名，未单独验证某一请求的作用。实验代码已移除。活动资格和起算条件见 [B 站活动规则](https://www.bilibili.com/blackboard/live/starve-2020-pc.html)。
+
 ## 构建与测试
 
 发布包使用支持 Rust 2024 edition 的 `x86_64-pc-windows-msvc` 工具链。安装 Visual Studio C++ Build Tools 和 Windows SDK 后，在 x64 Developer PowerShell 中执行以下命令，确保能找到 `rc.exe`。使用 `x86_64-pc-windows-gnu` 工具链时，脚本会将所需的 WebView2Loader.dll 复制到可执行文件旁。
