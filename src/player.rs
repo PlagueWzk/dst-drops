@@ -237,6 +237,14 @@ fn prepare_room(ctrl: &ICoreWebView2Controller, web: &ICoreWebView2) -> Result<(
         ] {
             web.AddWebResourceRequestedFilter(w!("https://*.hdslb.com/*"), kind)?;
         }
+        // 保留直播间主程序和官方播放器，只跳过独立的页脚、皮肤和字体脚本。
+        for script in [
+            w!("https://activity.hdslb.com/blackboard/static/*/footer-v2.min.js*"),
+            w!("https://activity.hdslb.com/blackboard/static/*/skin-v2.min.js*"),
+            w!("https://s1.hdslb.com/bfs/seed/jinkela/short/pc-client/bili-fonts.js*"),
+        ] {
+            web.AddWebResourceRequestedFilter(script, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT)?;
+        }
     }
     Ok(())
 }
@@ -378,13 +386,21 @@ fn drive(
                 }
                 previous = position.map(|p| (p, now));
                 // 等播放器完成选档再停绘。部分直播页隐藏后会暂停，只恢复一次。
-                if !hidden && !keep_visible && seconds >= 15.0 {
-                    unsafe { ctrl.SetIsVisible(false)? };
-                    hidden = true;
-                } else if hidden && since.elapsed().as_secs() >= 6 {
-                    unsafe { ctrl.SetIsVisible(true)? };
-                    hidden = false;
-                    keep_visible = true;
+                let hide = !hidden && !keep_visible && seconds >= 15.0;
+                let restore = hidden && since.elapsed().as_secs() >= 6;
+                if hide || restore {
+                    unsafe {
+                        ctrl.SetIsVisible(restore)?;
+                        if let Ok(view) = web.cast::<ICoreWebView2_19>() {
+                            let _ = view.SetMemoryUsageTargetLevel(if hide {
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                            } else {
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                            });
+                        }
+                    }
+                    hidden = hide;
+                    keep_visible = restore;
                 }
                 if since.elapsed().as_secs() >= 60 {
                     return Err("连续 60 秒未检测到视频推进，请检查登录、网络或房间状态".into());
