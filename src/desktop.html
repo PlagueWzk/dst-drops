@@ -240,6 +240,12 @@ function render(s){
  countdown()
 }
 window.chrome.webview.addEventListener('message',e=>render(e.data));
-setInterval(countdown,1000);send('ready')
+let timer;
+function syncClock(){
+ clearInterval(timer);
+ if(!document.hidden){countdown();timer=setInterval(countdown,1000)}
+}
+document.addEventListener('visibilitychange',syncClock);
+syncClock();send('ready')
 </script>
 </body></html>

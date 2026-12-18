@@ -210,6 +210,37 @@ fn played_seconds(wall: f64, delta: f64) -> f64 {
     }
 }
 
+fn prepare_room(ctrl: &ICoreWebView2Controller, web: &ICoreWebView2) -> Result<()> {
+    unsafe {
+        ctrl.SetBounds(RECT {
+            right: 480,
+            bottom: 270,
+            ..Default::default()
+        })?;
+        // 只在后台直播页过滤装饰资源，登录、账号查询和主界面保持原样。
+        let env = web.cast::<ICoreWebView2_2>()?.Environment()?;
+        let mut token = 0;
+        web.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let empty =
+                        env.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))?;
+                    args.SetResponse(&empty)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        for kind in [
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+        ] {
+            web.AddWebResourceRequestedFilter(w!("https://*.hdslb.com/*"), kind)?;
+        }
+    }
+    Ok(())
+}
+
 fn drive(
     hwnd: HWND,
     ctrl: &ICoreWebView2Controller,
@@ -226,7 +257,11 @@ fn drive(
     let mut rect = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut rect)?;
-        ctrl.SetBounds(rect)?;
+        if matches!(mode, Mode::Room(_)) {
+            prepare_room(ctrl, web)?;
+        } else {
+            ctrl.SetBounds(rect)?;
+        }
         web.Navigate(&HSTRING::from(url))?;
         if SetTimer(Some(hwnd), 1, 1000, None) == 0 {
             return Err("启动监测定时器失败".into());
@@ -255,6 +290,8 @@ fn drive(
     let mut since = Instant::now();
     let mut previous = None;
     let mut seconds = 0.0;
+    let mut hidden = false;
+    let mut keep_visible = false;
     let mut next_report = 60.0;
     let mut next_query = Instant::now();
     let mut query_until = next_query + Duration::from_secs(25);
@@ -315,6 +352,7 @@ fn drive(
                     let room = super::select(&ids)?;
                     println!("已选中饥荒分区房间 {room}，等待视频播放");
                     unsafe {
+                        prepare_room(ctrl, web)?;
                         web.Navigate(&HSTRING::from(format!("https://live.bilibili.com/{room}")))?;
                     }
                     mode = Mode::Room(room);
@@ -339,6 +377,15 @@ fn drive(
                     }
                 }
                 previous = position.map(|p| (p, now));
+                // 等播放器完成选档再停绘。部分直播页隐藏后会暂停，只恢复一次。
+                if !hidden && !keep_visible && seconds >= 15.0 {
+                    unsafe { ctrl.SetIsVisible(false)? };
+                    hidden = true;
+                } else if hidden && since.elapsed().as_secs() >= 6 {
+                    unsafe { ctrl.SetIsVisible(true)? };
+                    hidden = false;
+                    keep_visible = true;
+                }
                 if since.elapsed().as_secs() >= 60 {
                     return Err("连续 60 秒未检测到视频推进，请检查登录、网络或房间状态".into());
                 }

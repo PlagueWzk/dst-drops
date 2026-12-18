@@ -18,7 +18,7 @@ use webview2_com::{
 };
 use windows::{
     Win32::{Foundation::*, UI::WindowsAndMessaging::*},
-    core::{HSTRING, PWSTR},
+    core::{HSTRING, Interface, PWSTR},
 };
 
 enum Event {
@@ -310,6 +310,8 @@ pub fn run(
             return Err("窗口定时器启动失败".into());
         }
         let mut msg = MSG::default();
+        let memory = web.cast::<ICoreWebView2_19>().ok();
+        let mut background = false;
         while IsWindow(Some(hwnd)).as_bool() && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.hwnd == hwnd && msg.message == WM_TIMER && msg.wParam.0 == 1 {
                 for event in rx.try_iter() {
@@ -319,6 +321,21 @@ pub fn run(
                     dashboard.receive(event);
                 }
                 dashboard.tick(&tx);
+                let hidden = !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool();
+                if hidden != background {
+                    background = hidden;
+                    if let Some(web) = &memory {
+                        let _ = web.SetMemoryUsageTargetLevel(if hidden {
+                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                        } else {
+                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                        });
+                    }
+                    SetTimer(Some(hwnd), 1, if hidden { 1000 } else { 180 }, None);
+                }
+                if hidden {
+                    continue;
+                }
                 let state = dashboard.snapshot();
                 if state != last {
                     web.PostWebMessageAsJson(&HSTRING::from(state.to_string()))?;
@@ -337,6 +354,42 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_campaign_requires_current_binding_even_after_success() {
+        let at = now();
+        let mut ui = Dashboard::default();
+        ui.click(json!({"action":"start","rooms":"21167793"}))
+            .unwrap();
+        ui.receive(Event::Klei(
+            at,
+            Ok(Some(Campaign {
+                name: "Current".into(),
+                start: at - 60,
+                end: at + 3600,
+                images: Default::default(),
+            })),
+        ));
+        ui.news_at = at;
+        let (tx, _) = mpsc::channel();
+        for account in [
+            Some(json!({"binding":-1})),
+            Some(json!({"binding":0})),
+            None,
+        ] {
+            ui.receive(Event::Account(Some(json!({"binding":1,"seconds":300}))));
+            ui.retry = at + 60;
+            ui.tick(&tx);
+            assert_eq!(ui.retry, at + 60);
+            ui.receive(Event::Account(account.clone()));
+            ui.tick(&tx);
+            let view = ui.snapshot();
+            assert_eq!(view["account"], json!(account));
+            assert_eq!(view["retry"], 0);
+            assert_eq!(view["enabled"], true);
+            assert_eq!(view["running"], false);
+        }
+    }
+
     #[test]
     fn past_campaign_does_not_start_desktop_playback() {
         let mut ui = Dashboard::default();

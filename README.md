@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-[下载 Windows x64 Beta](https://github.com/PlagueWzk/dst-drops/releases/tag/v0.1.0-beta.2)，选择以 `windows-x64.zip` 结尾的附件，解压后双击 **dst-drops.exe**。桌面客户端不需要终端，命令行版 `dst-drops-cli.exe` 可选。
+[下载 Windows x64 Beta](https://github.com/PlagueWzk/dst-drops/releases/tag/v0.1.0-beta.3)，选择以 `windows-x64.zip` 结尾的附件，解压后双击 **dst-drops.exe**。桌面客户端不需要终端，命令行版 `dst-drops-cli.exe` 可选。
 
 发布包已静态链接 WebView2 加载器。电脑仍需安装 Microsoft Edge WebView2 Runtime，并能运行 Windows 自带的 curl.exe。未安装运行时可从 [微软网站](https://developer.microsoft.com/microsoft-edge/webview2/) 获取 Evergreen Runtime。
 
@@ -21,6 +21,10 @@
 ## 系统托盘
 
 主窗口右上角的 × 或 Alt+F4 会隐藏窗口，保留自动查询和已开启的挂机任务。最小化仍保留任务栏按钮。登录窗口可单独关闭。
+
+主窗口最小化或收入托盘时暂停界面刷新，在支持的 WebView2 版本上请求降低内存占用。恢复窗口后会显示最新状态。
+
+后台播放器使用 480 × 270 的显示区域，尝试选择房间提供的最低数字分辨率（如 720P）。如果无法识别画质菜单，会沿用播放器默认设置。显示区域大小不代表实际解码分辨率。直播页会隐藏弹幕、礼物等界面，限制部分图片和字体加载。累计播放 15 秒后尝试停止绘制画面，若视频连续 6 秒未推进则恢复绘制。播放和平台进度仍需分别核对。
 
 - 双击通知区域的绿色篝火图标恢复主窗口。若未显示，展开任务栏的隐藏图标。
 - 右键图标可选择「打开 DST Drops」或「退出程序」。退出会停止挂机并移除托盘图标。

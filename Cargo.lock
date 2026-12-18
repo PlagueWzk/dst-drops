@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "dst-drops"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "chrono",
  "regex-lite",
