@@ -1,5 +1,6 @@
 use qrcode::{Color, QrCode};
 use serde_json::Value;
+use std::os::windows::process::CommandExt;
 use std::{
     io::Write,
     process::{Child, Command, Stdio},
@@ -53,6 +54,7 @@ fn exchange(
         }
     }
     let mut child = Command::new("curl.exe")
+        .creation_flags(0x08000000)
         .args([
             "-q",
             "-fs",
@@ -119,6 +121,7 @@ fn display(url: &str) -> Result<Window, String> {
     }
     let mut win = Window(
         Command::new("powershell.exe")
+            .creation_flags(0x08000000)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -212,14 +215,18 @@ impl Session {
         Ok(request(url, Some(self))?.1)
     }
     pub fn progress(&self) -> Result<u64, String> {
+        duration(&self.account()?)
+    }
+    pub fn account(&self) -> Result<Value, String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "系统时间异常")?
             .as_millis();
-        duration(
-            &self.fetch(&format!(
-                "{LIVE}activity_php/v1/Famine/userWatchTime?_={now}"
-            ))?["data"],
+        let data = self.fetch(&format!(
+            "{LIVE}activity_php/v1/Famine/userWatchTime?_={now}"
+        ))?;
+        Ok(
+            serde_json::json!({"code":0,"bind_status":data["data"]["bind_status"],"duration":data["data"]["duration"]}),
         )
     }
 }

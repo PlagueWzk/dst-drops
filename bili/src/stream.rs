@@ -45,7 +45,7 @@ pub fn open(room: u64, session: Option<&Session>, seconds: u32) -> Result<impl R
         );
         match session {
             Some(s) => s.fetch(&url),
-            None => dst_drops_bili::fetch(&url),
+            None => crate::fetch(&url),
         }
     };
     let mut data = info(80)?;
@@ -132,7 +132,12 @@ fn tag(reader: &mut impl Read) -> io::Result<(usize, Option<u32>)> {
     Ok((size as usize + 15, video))
 }
 
-pub fn receive(mut reader: impl Read, seconds: u32, mut watch: Option<Watch<'_>>) -> Result<()> {
+pub fn receive(
+    mut reader: impl Read,
+    seconds: u32,
+    mut watch: Option<Watch<'_>>,
+    mut active: impl FnMut(u64) -> bool,
+) -> Result<()> {
     let start = Instant::now();
     let mut last = None;
     let mut bytes = 13u64;
@@ -158,6 +163,9 @@ pub fn receive(mut reader: impl Read, seconds: u32, mut watch: Option<Watch<'_>>
                 }
                 latest = Instant::now();
                 media_ms += u64::from(delta);
+                if !active(start.elapsed().as_secs()) {
+                    return Ok(());
+                }
                 if let Some(w) = watch.as_mut() {
                     w.advance(media_ms / 1000)?
                 }
@@ -195,4 +203,16 @@ fn lowest_room_quality() {
     assert_eq!(flv(&data).unwrap().1, 250);
     assert!(cdn("https://a.bilivideo.com"));
     assert!(!cdn("https://example.org@a.bilivideo.com"));
+}
+
+#[test]
+fn stop_before_reading_the_next_tag() {
+    let tag = [
+        9, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0x17, 1, 0, 0, 0, 1, 0, 0, 0, 17,
+    ];
+    let mut bytes = tag.repeat(3);
+    bytes[tag.len() + 6] = 33;
+    let mut reader = bytes.as_slice();
+    receive(&mut reader, 60, None, |_| false).unwrap();
+    assert_eq!(reader, tag);
 }

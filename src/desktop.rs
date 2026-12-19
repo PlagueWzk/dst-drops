@@ -5,21 +5,15 @@ use crate::{
     preview::{self, Source, Update},
     scheduler::{self, Player, Schedule},
 };
+use dst_drops_bili::login::Session;
 use serde_json::{Value, json};
 use std::{
-    env,
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::{Duration, Instant},
-};
-use webview2_com::{
-    CoTaskMemPWSTR, Microsoft::Web::WebView2::Win32::*, WebMessageReceivedEventHandler,
-};
-use windows::{
-    Win32::{Foundation::*, UI::WindowsAndMessaging::*},
-    core::{HSTRING, Interface, PWSTR},
 };
 
 enum Event {
@@ -27,18 +21,6 @@ enum Event {
     Klei(i64, Result<Option<Campaign>>),
     Account(Option<Value>),
     Preview(Update),
-}
-
-fn account() -> Option<Value> {
-    let out = Command::new(env::current_exe().ok()?)
-        .arg("progress")
-        .env("DST_DROPS_GUI", "1")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&out.stdout).ok()
 }
 
 const NO_PROGRESS: Duration = Duration::from_secs(15 * 60);
@@ -99,36 +81,8 @@ fn other_rooms(mut ids: Vec<String>, current: u64) -> Vec<String> {
 
 struct Playback {
     child: Player,
-    reports: Receiver<Value>,
     latest: Value,
     watch: ProgressWatch,
-}
-
-impl Playback {
-    fn start(ids: &[String], compat: bool) -> Result<Self> {
-        let mut child = Player::start(ids, true, compat)?;
-        let output = child.0.stdout.take().ok_or("无法读取播放器状态")?;
-        let (tx, reports) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(output)
-                .lines()
-                .map_while(std::result::Result::ok)
-            {
-                if let Ok(value) = serde_json::from_str::<Value>(&line)
-                    && value["room"].is_u64()
-                    && tx.send(value).is_err()
-                {
-                    break;
-                }
-            }
-        });
-        Ok(Self {
-            child,
-            reports,
-            latest: Value::Null,
-            watch: ProgressWatch::default(),
-        })
-    }
 }
 
 enum ListUpdate {
@@ -179,7 +133,8 @@ struct Dashboard {
     account_requested: Option<Instant>,
     account: Option<Value>,
     account_at: i64,
-    login: Option<Child>,
+    login: Option<Receiver<Result<Session>>>,
+    session: Option<Arc<Session>>,
     preview_pending: usize,
     steam_error: bool,
     community_error: bool,
@@ -270,15 +225,11 @@ impl Dashboard {
                 self.news_at = 0;
             }
             "login" if self.login.is_none() && !self.account_busy => {
-                self.login = Some(
-                    Command::new(env::current_exe().map_err(|e| e.to_string())?)
-                        .args(["login", "--once"])
-                        .env("DST_DROPS_SCHEDULED", "1")
-                        .stdin(Stdio::piped())
-                        .spawn()
-                        .map_err(|e| e.to_string())?,
-                );
-                self.account = None;
+                let (tx, rx) = mpsc::channel();
+                self.login = Some(rx);
+                thread::spawn(move || {
+                    let _ = tx.send(Session::login());
+                });
             }
             "check" if self.checking.is_none() => {
                 self.checked_input = input.to_owned();
@@ -334,6 +285,14 @@ impl Dashboard {
             "rooms" => open("https://link.bilibili.com/p/eden/news#/newsDetail?id=1891")?,
             "binding" => open("https://accounts.klei.com/account/info")?,
             "details" => open(crate::KLEI)?,
+            "reward" => open(
+                self.schedule
+                    .last
+                    .as_ref()
+                    .and_then(|c| c.images.last())
+                    .and_then(|v| v.as_deref())
+                    .ok_or("尚无奖励图片")?,
+            )?,
             "steam" | "community" => {
                 let (source, fallback) = if msg["action"] == "steam" {
                     (
@@ -418,12 +377,17 @@ impl Dashboard {
             self.switching = None;
             self.apply_selection(ids, room);
         }
-        if let Some(login) = &mut self.login
-            && !matches!(login.try_wait(), Ok(None))
-        {
+        if let Some(result) = self.login.as_ref().and_then(|r| r.try_recv().ok()) {
             self.login = None;
-            self.account_at = 0;
-            self.account = None;
+            match result {
+                Ok(s) => {
+                    self.playback = None;
+                    self.session = Some(Arc::new(s));
+                    self.account = None;
+                    self.account_at = 0;
+                }
+                Err(e) => self.error = Some(e),
+            }
         }
         if !self.campaign_busy && self.schedule.next <= at {
             self.campaign_busy = true;
@@ -435,7 +399,8 @@ impl Dashboard {
         let check_progress = self.playback.as_ref().is_some_and(|p| {
             p.watch.due(Instant::now()) && !self.account_requested.is_some_and(|t| p.watch.due(t))
         });
-        if !self.account_busy
+        if let Some(session) = self.session.clone()
+            && !self.account_busy
             && self.login.is_none()
             && (at >= self.account_at + 300 || check_progress)
         {
@@ -443,7 +408,10 @@ impl Dashboard {
             self.account_requested = Some(Instant::now());
             let tx = tx.clone();
             thread::spawn(move || {
-                let _ = tx.send(Event::Account(account()));
+                let _ =
+                    tx.send(Event::Account(session.account().ok().map(
+                        |v| json!({"binding":v["bind_status"],"seconds":v["duration"]}),
+                    )));
             });
         }
         if self.preview_pending == 0 && at >= self.news_at + 3600 {
@@ -461,9 +429,9 @@ impl Dashboard {
             self.playback = None;
             self.retry = 0;
         } else if let Some(p) = &mut self.playback {
-            match p.child.0.try_wait() {
-                Ok(None) => {
-                    if let Some(latest) = p.reports.try_iter().last() {
+            match p.child.finished() {
+                None => {
+                    if let Some(latest) = p.child.reports.try_iter().last() {
                         let playing = latest["elapsed"].as_u64().unwrap_or(0) > 0
                             && latest["stalled"] == false;
                         p.watch.observe(
@@ -477,8 +445,11 @@ impl Dashboard {
                         }
                     }
                 }
-                Ok(Some(exit)) => self.player_exited(exit.code(), at),
-                Err(_) => self.player_exited(None, at),
+                Some(Ok(())) => self.player_exited(Some(0), at),
+                Some(Err(e)) => {
+                    self.error = Some(e);
+                    self.player_exited(None, at);
+                }
             }
         } else if at >= self.retry {
             let next = self.next_room.take().map(|id| [id.to_string()]);
@@ -489,13 +460,13 @@ impl Dashboard {
             } else {
                 &self.ids
             };
-            // 无进度自动换房时保留完整业务脚本，手动选房或重新开始后再尝试精简。
-            match Playback::start(ids, self.no_progress_room.is_some()) {
-                Ok(p) => self.playback = Some(p),
-                Err(e) => {
-                    self.error = Some(e);
-                    self.retry = at + 60;
-                }
+            if let Some(session) = self.session.clone() {
+                self.error = None;
+                self.playback = Some(Playback {
+                    child: Player::start(ids, session, true),
+                    latest: Value::Null,
+                    watch: ProgressWatch::default(),
+                });
             }
         }
     }
@@ -565,87 +536,30 @@ impl Dashboard {
     }
 }
 
-pub fn run(
-    hwnd: HWND,
-    ctrl: &ICoreWebView2Controller,
-    web: &ICoreWebView2,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+pub fn run() -> Result<()> {
+    let mut ui = Dashboard::default();
     let (tx, rx) = mpsc::channel();
-    let actions = tx.clone();
-    let mut dashboard = Dashboard::default();
-    let mut last = Value::Null;
-    unsafe {
-        let mut size = RECT::default();
-        GetClientRect(hwnd, &mut size)?;
-        ctrl.SetBounds(size)?;
-        web.Settings()?.SetAreDefaultContextMenusEnabled(false)?;
-        web.Settings()?.SetIsStatusBarEnabled(false)?;
-        let mut token = 0;
-        web.add_WebMessageReceived(
-            &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-                if let Some(args) = args {
-                    let mut source = PWSTR::null();
-                    args.Source(&mut source)?;
-                    if CoTaskMemPWSTR::from(source).to_string() != "about:blank" {
-                        return Ok(());
-                    }
-                    let mut raw = PWSTR::null();
-                    args.WebMessageAsJson(&mut raw)?;
-                    if let Ok(value) = serde_json::from_str(&CoTaskMemPWSTR::from(raw).to_string())
-                    {
-                        let _ = actions.send(Event::Click(value));
-                    }
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-        web.NavigateToString(&HSTRING::from(include_str!("desktop.html")))?;
-        if SetTimer(Some(hwnd), 1, 180, None) == 0 {
-            return Err("窗口定时器启动失败".into());
+    crate::window::run(move |action, rooms| {
+        for event in rx.try_iter() {
+            ui.receive(event)
         }
-        let mut msg = MSG::default();
-        let memory = web.cast::<ICoreWebView2_19>().ok();
-        let mut background = false;
-        while IsWindow(Some(hwnd)).as_bool() && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.hwnd == hwnd && msg.message == WM_TIMER && msg.wParam.0 == 1 {
-                for event in rx.try_iter() {
-                    if matches!(&event,Event::Click(v) if v["action"]=="ready") {
-                        last = Value::Null;
-                    }
-                    dashboard.receive(event);
-                }
-                dashboard.tick(&tx);
-                let hidden = !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool();
-                if hidden != background {
-                    background = hidden;
-                    if let Some(web) = &memory {
-                        let _ = web.SetMemoryUsageTargetLevel(if hidden {
-                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-                        } else {
-                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-                        });
-                    }
-                    SetTimer(Some(hwnd), 1, if hidden { 1000 } else { 180 }, None);
-                }
-                if hidden {
-                    continue;
-                }
-                let state = dashboard.snapshot();
-                if state != last {
-                    web.PostWebMessageAsJson(&HSTRING::from(state.to_string()))?;
-                    last = state;
-                }
-            } else {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+        if !action.is_empty() {
+            ui.receive(Event::Click(json!({"action":action,"rooms":rooms})));
         }
-        web.remove_WebMessageReceived(token)?;
-    }
-    Ok(())
+        ui.tick(&tx);
+        let mut view = ui.snapshot();
+        view["status"] = json!(ui.schedule.label(now()).1);
+        view["news"] = json!(
+            ui.schedule
+                .previews
+                .lines(ui.schedule.last.as_ref(), now())
+                .join("\n")
+        );
+        view["signed"] = json!(ui.session.is_some());
+        view
+    })
+    .map_err(|e| e.to_string())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,7 +8,7 @@ pub fn describe(value: &Value) -> Result<String> {
         return Err("B 站进度查询失败，未获取有效时长".into());
     }
     match value["bind_status"].as_i64() {
-        Some(-1) => return Ok("B 站 · 当前 WebView2 未登录，请运行 login。观看进度未知。".into()),
+        Some(-1) => return Ok("B 站 · 当前会话未登录，请重新扫码。观看进度未知。".into()),
         Some(0) => return Ok("B 站 · 当前账号未绑定科雷，无法累计观看时长。".into()),
         Some(1) => (),
         _ => return Err("B 站返回的绑定状态无法识别".into()),

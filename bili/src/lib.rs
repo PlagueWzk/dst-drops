@@ -1,3 +1,6 @@
+pub mod login;
+pub mod stream;
+pub mod watch;
 use serde_json::Value;
 use std::{os::windows::process::CommandExt, process::Command};
 type Result<T> = std::result::Result<T, String>;

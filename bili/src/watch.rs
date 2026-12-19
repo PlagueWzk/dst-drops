@@ -1,5 +1,5 @@
 use crate::login::{Session, UA};
-use dst_drops_bili::{fetch, room_info};
+use crate::{fetch, room_info};
 use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use serde_json::{Value, json};

@@ -1,19 +1,16 @@
 mod campaign;
 mod desktop;
-mod player;
 mod preview;
 mod progress;
 mod scheduler;
 mod tray;
+mod window;
 
 use dst_drops_bili::{
     ANCHORS, AREA, activity_anchors, download, fetch, offline, recommendations, room_info, select,
 };
 use serde_json::Value;
-use std::{
-    env,
-    process::{Command, ExitCode},
-};
+use std::{env, process::ExitCode, sync::Arc};
 
 const NEWS: &str = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=322330&count=30&feeds=steam_community_announcements";
 const KLEI: &str = "https://klei.gg/currentdrop";
@@ -88,9 +85,15 @@ fn open(url: &str) -> Result<()> {
 
 const ALL_OFFLINE: u8 = 2;
 
-fn menu() -> Result<()> {
+use dst_drops_bili::login::Session;
+
+fn show_progress(session: &Session) -> Result<()> {
+    println!("{}", progress::describe(&session.account()?)?);
+    Ok(())
+}
+
+fn menu(mut session: Option<Arc<Session>>) -> Result<()> {
     use std::io::{self, Write};
-    let executable = env::current_exe().map_err(|e| e.to_string())?;
     loop {
         println!(
             "\nDST Drops · 主菜单\n1  查询观看进度    2  查看活动    3  自动挂机\n4  仅监测活动      5  重新登录    Q  退出"
@@ -105,41 +108,52 @@ fn menu() -> Result<()> {
         {
             return Ok(());
         }
-        let args: &[&str] = match line.trim() {
-            "1" => &["progress"],
-            "2" => &["check"],
-            "3" => &["auto"],
-            "4" => &["watch"],
-            "5" => &["login", "--once"],
+        let choice = line.trim();
+        let result = match choice {
+            "1" | "5" => {
+                if choice == "5" || session.is_none() {
+                    match Session::login() {
+                        Ok(s) => session = Some(Arc::new(s)),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            continue;
+                        }
+                    }
+                }
+                show_progress(session.as_ref().unwrap())
+            }
+            "2" => scheduler::check(),
+            "3" => scheduler::monitor(Some(&[]), &mut session),
+            "4" => scheduler::monitor(None, &mut session),
             "q" | "Q" => return Ok(()),
             _ => continue,
         };
-        if let Err(e) = Command::new(&executable).args(args).status() {
-            eprintln!("启动失败 · {e}");
+        if let Err(e) = result {
+            eprintln!("{e}")
         }
     }
 }
-
 fn run() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("check");
     match command {
         "check" => scheduler::check()?,
-        "watch" => scheduler::monitor(None)?,
-        "auto" => scheduler::monitor(Some(&args[1..]))?,
+        "watch" => scheduler::monitor(None, &mut None)?,
+        "auto" => scheduler::monitor(Some(&args[1..]), &mut None)?,
         "area" => open(AREA)?,
         "login" => {
-            player::run(player::Mode::Login)?;
+            let session = Arc::new(Session::login()?);
+            show_progress(&session)?;
             if !args.iter().any(|arg| arg == "--once") {
-                menu()?;
+                menu(Some(session))?;
             }
         }
-        "menu" => menu()?,
-        "progress" => player::run(player::Mode::Progress)?,
+        "menu" => menu(None)?,
+        "progress" => show_progress(&Session::login()?)?,
         "find" => {
             let room = select(&recommendations()?)?.ok_or("推荐房间均已下播")?;
             println!("已选中 B 站活动推荐房间 {room}，请核对平台累计时长");
-            player::run(player::Mode::Room(room))?;
+            scheduler::play(room)?;
         }
         "account" => open("https://accounts.klei.com/account/info")?,
         "details" => open(KLEI)?,
@@ -150,7 +164,7 @@ fn run() -> Result<ExitCode> {
             let url = format!("https://live.bilibili.com/{room}");
             println!("正在播饥荒 · {url}（掉落资格需自行核实）");
             if command == "play" {
-                player::run(player::Mode::Room(room))?;
+                scheduler::play(room)?;
             }
         }
         _ => println!(
@@ -163,7 +177,7 @@ fn run() -> Result<ExitCode> {
 pub fn entry(gui: bool) -> ExitCode {
     let desktop = gui && env::args_os().len() == 1;
     match if desktop {
-        player::run(player::Mode::Desktop).map(|_| ExitCode::SUCCESS)
+        desktop::run().map(|_| ExitCode::SUCCESS)
     } else {
         run()
     } {

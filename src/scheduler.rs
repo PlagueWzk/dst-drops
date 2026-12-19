@@ -4,10 +4,12 @@ use crate::{
     preview::{self, Previews, Source, Update},
 };
 use std::{
-    env,
     io::{self, IsTerminal, Write},
-    process::{Child, Command, Stdio},
     sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -88,7 +90,7 @@ impl Schedule {
         }
     }
 
-    fn label(&self, at: i64) -> (Phase, String) {
+    pub(crate) fn label(&self, at: i64) -> (Phase, String) {
         let (phase, text) = campaign::status(self.last.as_ref(), at, self.verified.is_some());
         if self.last.as_ref().is_some_and(|c| c.end > at) {
             return (phase, text);
@@ -156,47 +158,115 @@ impl Schedule {
     }
 }
 
-pub(crate) struct Player(pub Child);
+use dst_drops_bili::{login::Session, stream, watch::Watch};
+
+pub(crate) struct Player {
+    stop: Arc<AtomicBool>,
+    pub reports: mpsc::Receiver<serde_json::Value>,
+    done: mpsc::Receiver<Result<()>>,
+}
 
 impl Player {
-    pub fn start(ids: &[String], desktop: bool, compat: bool) -> Result<Self> {
-        let mut command = Command::new(env::current_exe().map_err(|e| e.to_string())?);
-        if compat {
-            command.env("DST_DROPS_COMPAT", "1");
+    pub fn start(ids: &[String], session: Arc<Session>, desktop: bool) -> Self {
+        let ids = ids.to_vec();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let (tx, reports) = mpsc::channel();
+        let (finish, done) = mpsc::channel();
+        thread::spawn(move || {
+            let result = (|| {
+                let candidates = if ids.is_empty() {
+                    crate::recommendations()?
+                } else {
+                    ids
+                };
+                let room = crate::select(&candidates)?.ok_or("指定房间均已下播")?;
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                println!("正在连接房间 {room}");
+                let reader = stream::open(room, Some(&session), u32::MAX)?;
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let watch = Watch::start(&session, room)?;
+                let mut reported = 0;
+                let mut offline = false;
+                let mut account_error = None;
+                let mut room_check = 30;
+                let mut progress_check = 300;
+                let received = stream::receive(reader, u32::MAX, Some(watch), |elapsed| {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if elapsed > reported {
+                        reported = elapsed;
+                        if elapsed >= room_check {
+                            room_check = elapsed + 30;
+                            if crate::room_info(room).and_then(|d| crate::offline(&d)) == Ok(true) {
+                                offline = true;
+                                return false;
+                            }
+                        }
+                        if desktop {
+                            let _ = tx.send(
+                                serde_json::json!({"room":room,"elapsed":elapsed,"stalled":false}),
+                            );
+                        } else if elapsed >= progress_check {
+                            progress_check = elapsed + 300;
+                            match session.progress() {
+                                Ok(n) => println!("本地接收 {elapsed} 秒 · 平台累计 {n} 秒"),
+                                Err(e) => {
+                                    account_error = Some(e);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    !cancelled.load(Ordering::Relaxed)
+                });
+                if let Some(e) = account_error {
+                    return Err(e);
+                }
+                if received.is_err()
+                    && crate::room_info(room).and_then(|d| crate::offline(&d)) == Ok(true)
+                {
+                    offline = true
+                }
+                if offline { Ok(()) } else { received }
+            })();
+            let _ = finish.send(result);
+        });
+        Self {
+            stop,
+            reports,
+            done,
         }
-        if desktop {
-            command.env("DST_DROPS_GUI", "1").stdout(Stdio::piped());
+    }
+    pub fn finished(&self) -> Option<Result<()>> {
+        match self.done.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("拉流线程退出".into())),
         }
-        if ids.is_empty() {
-            command.arg("find");
-        } else {
-            command.arg("play").args(ids);
-        }
-        command
-            .stdin(Stdio::piped())
-            .env("DST_DROPS_SCHEDULED", "1")
-            .spawn()
-            .map(Self)
-            .map_err(|e| format!("启动播放器失败 · {e}"))
     }
 }
-
 impl Drop for Player {
     fn drop(&mut self) {
-        // 关掉管道，让 WebView2 正常释放配置。选房请求阻塞时限制退出等待时间。
-        drop(self.0.stdin.take());
-        for _ in 0..25 {
-            if matches!(self.0.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.stop.store(true, Ordering::Relaxed)
     }
 }
 
-pub fn monitor(auto: Option<&[String]>) -> Result<()> {
+fn sign_in() -> Result<Arc<Session>> {
+    let session = Session::login()?;
+    println!("已绑定 · 平台累计 {} 秒", session.progress()?);
+    Ok(Arc::new(session))
+}
+pub fn play(room: u64) -> Result<()> {
+    let player = Player::start(&[room.to_string()], sign_in()?, false);
+    player.done.recv().map_err(|_| "拉流线程退出")?
+}
+pub fn monitor(auto: Option<&[String]>, session: &mut Option<Arc<Session>>) -> Result<()> {
     if let Some(ids) = auto {
         if ids.iter().any(|s| !matches!(s.parse::<u64>(), Ok(1..))) {
             return Err("请提供正整数房间号".into());
@@ -219,6 +289,7 @@ pub fn monitor(auto: Option<&[String]>) -> Result<()> {
     let mut next_news = 0;
     let mut previous_news = String::new();
     let mut player: Option<Player> = None;
+
     let mut retry = 0;
     let mut last_line = String::new();
     let interactive = io::stdout().is_terminal();
@@ -268,18 +339,23 @@ pub fn monitor(auto: Option<&[String]>) -> Result<()> {
                 }
                 retry = 0;
             } else if let Some(child) = &mut player {
-                if let Some(exit) = child.0.try_wait().map_err(|e| e.to_string())? {
+                if let Some(result) = child.finished() {
                     player = None;
-                    retry = if exit.success() {
-                        at
-                    } else {
-                        println!("\n播放器退出（{exit}），60 秒后重新选房");
-                        at + 60
+                    retry = match result {
+                        Ok(()) => at,
+                        Err(e) => {
+                            eprintln!("拉流停止 · {e} · 60 秒后重试");
+                            at + 60
+                        }
                     };
                 }
             } else if at >= retry {
-                println!("\n正在启动后台播放器");
-                player = Some(Player::start(ids, false, false)?);
+                if session.is_none() {
+                    *session = Some(sign_in()?)
+                } else if let Some(s) = session.as_ref() {
+                    s.progress()?;
+                }
+                player = Some(Player::start(ids, session.as_ref().unwrap().clone(), false));
             }
         }
         let action = if phase == Phase::Active && !allowed {
