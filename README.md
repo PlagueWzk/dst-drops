@@ -1,23 +1,56 @@
-# dst-drops
+# DST Drops · 饥荒联机版 B站直播掉落助手
 
-《饥荒联机版》直播掉落助手。面向 Windows x64，使用原生 Win32 窗口和 Rust 拉流。三个程序共享扫码、直播接收与进度查询模块，不需要内嵌浏览器或 FFmpeg。
+[![GitHub 正式版](https://img.shields.io/github/v/release/PlagueWzk/dst-drops?label=Release)](https://github.com/PlagueWzk/dst-drops/releases/latest)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-0078D4)](https://github.com/PlagueWzk/dst-drops/releases/latest)
+[![Rust](https://img.shields.io/badge/Rust-native_streaming-B7410E)](bili/src/stream.rs)
+
+想参加《饥荒联机版》的 B站直播掉宝，又不想一直开着直播网页？**DST Drops** 是一款低占用的 Windows 皮肤掉落助手，支持后台自动挂机、主播下播后自动换房，每 5 分钟查询一次 B 站认可的观看时长。
+
+A lightweight **Don't Starve Together (DST)** skin drops helper for **Bilibili** on Windows. It tracks Klei campaigns, switches live rooms automatically and checks watch time reported by Bilibili. Built in Rust, with no browser or FFmpeg required for streaming.
+
+**[下载 Windows x64 正式版](https://github.com/PlagueWzk/dst-drops/releases/latest)** · [快速开始](#快速开始) · [资源占用实测](#资源占用实测) · [命令行](#命令行) · [反馈问题](https://github.com/PlagueWzk/dst-drops/issues)
+
+## 挂机时它会做什么？
+
+- **查活动**　汇总科雷、Steam 和其乐的掉落消息，显示皮肤名称和北京时间倒计时。只有科雷确认活动进行中，自动模式才会连接直播间。
+- **选房和换房**　从 B 站饥荒活动推荐名单中挑选正在直播的房间。桌面版连续 15 分钟没看到进度增长时，会再次查询平台，确认后尝试更换主播。
+- **查掉落进度**　分开显示本次接收时长和 B 站累计时长，查看离头像、背景、皮肤的观看门槛还差多久。奖励是否到账请在游戏内核实。
+- **降低后台占用**　用 Rust 接收房间提供的最低画质直播流，不解码、不渲染、不保存视频。桌面版使用 Win32 原生窗口，无需 WebView2 或 FFmpeg。
+
+## 资源占用实测
+
+同一直播间的两次测试中，B 站累计观看时长都增加了 **15 分钟**。独立拉流程序的平均内存占用从 226.5 MiB 降至 **8.42 MiB**，降低约 96%。
+
+| 测试方式 | 平均工作集 | 采样峰值 | 平均 CPU |
+| --- | ---: | ---: | ---: |
+| Rust 原生拉流 | **8.42 MiB** | 8.59 MiB | 0.0051% |
+| 旧版原生程序与 FFmpeg 解码器合计 | 226.5 MiB | 246.1 MiB | 0.30% |
+
+原生拉流数据来自独立测试程序 `dst-drops-native.exe`，不包含桌面界面、扫码窗口和短时 curl 进程。**仍会消耗网络流量**，该房间最低档约 0.98 GB/小时，其他房间随码率变化。[查看测试条件和平台读数](#测试记录)
 
 ## 快速开始
 
-[下载 v1.0 Windows x64 正式版](https://github.com/PlagueWzk/dst-drops/releases/download/v1.0/dst-drops-v1.0-windows-x64.zip)，解压后即可使用。桌面版和命令行版均采用原生拉流。若已下载早期 v1.0，请从托盘退出旧版，重新下载并解压到新目录。程序需要 Windows 自带的 PowerShell 和 curl.exe。
+1. [下载最新版](https://github.com/PlagueWzk/dst-drops/releases/latest) 中以 `windows-x64.zip` 结尾的压缩包，解压后双击 **`dst-drops.exe`**。Windows 需能运行自带的 PowerShell 和 `curl.exe`。
+2. 点击「扫码登录」，用哔哩哔哩 App 确认。首次参与请先在[科雷账号页](https://accounts.klei.com/account/info)完成绑定。登录仅在当前进程内有效，退出后需重新扫码。
+3. **房间号留空，点击「开始挂机」**。桌面版确认活动有效、账号已绑定后自动选房。想跟随指定主播，可以填写房间号，或从「活动推荐」中选择。
+4. 关闭窗口后程序会继续在系统托盘运行，双击托盘图标恢复。点「停止挂机」会保留活动和进度查询，右键托盘图标选择「退出程序」可完全退出。
 
-1. 双击 **dst-drops.exe**，查看科雷活动、Steam 和其乐预告。点击「奖励图片」可在默认浏览器查看科雷奖励图。
-2. 点击「扫码登录」，用哔哩哔哩 App 扫码并确认。请先绑定科雷账号。登录仅在当前进程内有效，退出后需重新扫码。程序不读取旧版浏览器数据，不保存登录凭据。
-3. 房间号留空时自动选择活动推荐房间，也可填写数字房间号，多个用空格或逗号分隔。点击「活动推荐」加载下拉列表，选中后填入房间号。「检测房间」查询直播状态、分区和推荐情况。
-4. 点击「开始挂机」。桌面版确认科雷活动进行中、账号已绑定后才连接直播间。挂机中可填写新房间号并点「切换房间」。点击「停止挂机」只停止拉流，活动和进度查询继续。
-5. 关闭窗口或按 Alt+F4 会隐藏到托盘。双击托盘图标恢复窗口，右键选择「退出程序」结束进程。再次启动默认只查询活动。
+觉得它帮你省去了反复找直播间的麻烦？欢迎点一下仓库右上角的 **Star ⭐**，下次有新皮肤时也方便找回来。
 
-## 拉流、换房和进度
+## 常见问题
 
-- 选择房间实际可用的最低 FLV/AVC 画质，完整接收媒体并读取视频时间戳，不解码、不渲染、不保存。媒体时间与实际经过时间都达到平台要求的间隔才继续上报。开流缓存可能导致媒体时间略长。
-- 平台累计来自 [B 站饥荒活动](https://live.bilibili.com/blackboard/starve-2020-pc.html)，每 5 分钟查询。账号累计与本次本地接收时间分别显示。活动期次、掉落资格与奖励到账请另行核实。
-- 自动模式约每 30 秒检查下播。桌面版指定房间不可用时改用活动推荐。连续 15 分钟未见平台时长增长时重新查询，确认仍无增长后尝试其他推荐房间，没有候选时继续接收并在 5 分钟后复查。
-- 连接中断或媒体时间戳异常时会停止本次接收，自动模式可以重新选房。请避免同时运行多个客户端。
+### 挂了几分钟，为什么进度还没变？
+
+桌面版每 5 分钟查询一次[哔哩哔哩饥荒活动](https://live.bilibili.com/blackboard/starve-2020-pc.html)的累计时长，平台结算也可能延迟。先确认账号绑定和当期活动，再点「检测房间」查看开播状态、分区及推荐情况。请避免同一账号同时运行多个客户端。
+
+### 能指定主播吗？主播下播怎么办？
+
+可以填写多个房间号，用空格或逗号分隔。挂机中修改后点「切换房间」。自动模式约每 30 秒检查下播，桌面版在指定房间不可用时改用活动推荐。若平台时长停滞又找不到其他推荐房间，会继续接收并在 5 分钟后复查。
+
+### 会自动领奖吗？
+
+不会。DST Drops 只跟踪饥荒活动的观看进度，不能确认奖励到账。活动资格和起算条件以 [B 站活动规则](https://www.bilibili.com/blackboard/live/starve-2020-pc.html)为准。
+
 
 ## 命令行
 
@@ -41,6 +74,10 @@
 ```
 
 `auto` 可换成指定房间号，最后的参数为 1～1800 秒。默认匿名拉流 30 秒，`--login` 用于扫码后仅接收和查询，`--watch` 在接收时开启直播会话。此程序不自动换房。请先确认当期活动并暂停同账号其他直播。
+
+<details>
+
+<summary>活动来源、检查频率与自动挂机规则</summary>
 
 ## 预告与检查频率
 
@@ -74,7 +111,13 @@
 
 该文件只提供一个活动窗口，不区分直播平台。**按此窗口播放不保证 B 站同步开放或计入时长。** 预告可以调整检查频率，不能触发播放。新活动若没有提前列出，可能到下次轮询才会发现。
 
-会话生命周期参考 [BiliDropsHelper](https://github.com/Sierror0908/BiliDropsHelper/blob/68ce894c99d3d159bf1eacaaba949c47aadcc630/src-tauri/src/manager.rs#L1624) 和 [BiliBiliDropsMiner](https://github.com/mi0e/BiliBiliDropsMiner/blob/f14de37b0517c3f9e72c6efcb8330ea7f4a0cec4/bilibili_drops_miner/x25kn_worker.py#L121)。实验使用饥荒专属进度，未接入通用掉宝任务或自动领奖。
+</details>
+
+## 测试记录
+
+<details>
+
+<summary>展开查看两次拉流实测与早期对照结果</summary>
 
 ### 2026-12-19 Rust 原生拉流实测
 
@@ -98,6 +141,8 @@
 
 恢复网络请求后单独查询仍为 265 分钟。这组结果支持直播间统计服务参与计时，无法确定服务端完整判定条件。过滤覆盖整个统计域名，未单独验证某一请求的作用。实验代码已移除。活动资格和起算条件见 [B 站活动规则](https://www.bilibili.com/blackboard/live/starve-2020-pc.html)。
 
+</details>
+
 ## 构建与测试
 
 发布包使用支持 Rust 2024 edition 的 `x86_64-pc-windows-msvc` 工具链。安装 Visual Studio C++ Build Tools 和 Windows SDK 后，在 x64 Developer PowerShell 中执行以下命令，确保能找到 `rc.exe`。
@@ -113,3 +158,7 @@ cargo test --locked
 - [科雷当期链接](https://klei.gg/currentdrop)及 [Steam 公告](https://store.steampowered.com/news/app/322330)
 - [饥荒维基的直播掉落记录](https://dontstarve.huijiwiki.com/wiki/直播掉落)提供历史日期、绑定说明和 30 / 90 / 180 分钟累计门槛
 - [B 站分区列表](https://api.live.bilibili.com/room/v1/Area/getList)中饥荒为 6 / 218。房间状态取自 B 站 room/v1/Room/get_info，接口可用性可能变化。
+
+## 致谢
+
+会话生命周期参考 [BiliDropsHelper](https://github.com/Sierror0908/BiliDropsHelper/blob/68ce894c99d3d159bf1eacaaba949c47aadcc630/src-tauri/src/manager.rs#L1624) 和 [BiliBiliDropsMiner](https://github.com/mi0e/BiliBiliDropsMiner/blob/f14de37b0517c3f9e72c6efcb8330ea7f4a0cec4/bilibili_drops_miner/x25kn_worker.py#L121）。
