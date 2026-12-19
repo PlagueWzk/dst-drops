@@ -9,7 +9,8 @@ use std::{
 
 const PASSPORT: &str = "https://passport.bilibili.com/x/passport-login/web/qrcode/";
 const LIVE: &str = "https://api.live.bilibili.com/";
-pub struct Session(String);
+pub const UA: &str = "dst-drops-native/0.1";
+pub struct Session(String, String);
 
 fn safe(s: &str) -> bool {
     !s.is_empty()
@@ -19,18 +20,45 @@ fn safe(s: &str) -> bool {
 
 // URL、登录响应和会话只经过匿名管道，禁止跟随跳转。
 fn request(url: &str, session: Option<&Session>) -> Result<(String, Value), String> {
-    if !safe(url) || !(url.starts_with(LIVE) || session.is_none() && url.starts_with(PASSPORT)) {
+    exchange(url, session, None)
+}
+
+fn exchange(
+    url: &str,
+    session: Option<&Session>,
+    post: Option<(u64, Option<String>)>,
+) -> Result<(String, Value), String> {
+    if !safe(url)
+        || !(url.starts_with(LIVE)
+            || session.is_none() && url.starts_with(PASSPORT)
+            || post.is_some() && url.starts_with("https://live-trace.bilibili.com/xlive/")
+            || url == "https://api.bilibili.com/x/web-interface/nav")
+    {
         return Err("请求地址无效".into());
     }
     let mut config = format!("url = \"{url}\"\n");
-    if let Some(Session(value)) = session {
-        config.push_str(&format!("cookie = \"SESSDATA={value}\"\n"));
+    if let Some(Session(value, csrf)) = session {
+        if let Some((room, body)) = post {
+            config.push_str(&format!("request = POST\nreferer = \"https://live.bilibili.com/{room}\"\nheader = \"Origin: https://live.bilibili.com\"\nheader = \"Cookie: SESSDATA={value}; bili_jct={csrf}\"\n"));
+            if let Some(json) = body {
+                config.push_str(&format!(
+                    "header = \"Content-Type: application/json\"\ndata = {}\n",
+                    Value::String(json)
+                ));
+            } else {
+                config.push_str("data = \"\"\n");
+            }
+        } else {
+            config.push_str(&format!("cookie = \"SESSDATA={value}\"\n"));
+        }
     }
     let mut child = Command::new("curl.exe")
         .args([
             "-q",
             "-fs",
             "--globoff",
+            "--user-agent",
+            UA,
             "--max-time",
             "12",
             "--referer",
@@ -115,14 +143,19 @@ fn display(url: &str) -> Result<Window, String> {
 }
 
 fn session(headers: &str) -> Result<Session, String> {
-    headers
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-        .filter_map(|(_, v)| v.trim().split(';').next()?.strip_prefix("SESSDATA="))
-        .find(|value| safe(value))
-        .map(|v| Session(v.into()))
-        .ok_or("未取得登录会话".into())
+    let cookie = |name: &str| {
+        headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, v)| v.trim().split(';').next()?.strip_prefix(name))
+            .find(|value| safe(value))
+            .map(String::from)
+    };
+    Ok(Session(
+        cookie("SESSDATA=").ok_or("未取得登录会话")?,
+        cookie("bili_jct=").unwrap_or_default(),
+    ))
 }
 
 fn duration(data: &Value) -> Result<u64, String> {
@@ -135,6 +168,15 @@ fn duration(data: &Value) -> Result<u64, String> {
 }
 
 impl Session {
+    pub fn csrf(&self) -> Result<&str, String> {
+        if self.1.is_empty() {
+            return Err("登录未返回 CSRF".into());
+        }
+        Ok(&self.1)
+    }
+    pub fn post(&self, url: &str, room: u64, body: Option<String>) -> Result<Value, String> {
+        Ok(exchange(url, Some(self), Some((room, body)))?.1)
+    }
     pub fn login() -> Result<Self, String> {
         let (_, json) = request(&format!("{PASSPORT}generate"), None)?;
         let key = json["data"]["qrcode_key"]
@@ -204,7 +246,7 @@ fn isolated_session() {
     assert!(session("Other: SESSDATA=sample").is_err());
     assert!(session("Set-cookie: SESSDATA=bad\"").is_err());
     assert!(
-        Session("sample".into())
+        Session("sample".into(), String::new())
             .fetch("https://api.live.bilibili.com.example.org/")
             .is_err()
     );
