@@ -178,7 +178,7 @@ fn session(mode: Mode) -> Result<()> {
     let web = unsafe {
         let web = ctrl.CoreWebView2()?;
         web.cast::<ICoreWebView2_8>()?.SetIsMuted(true)?;
-        ctrl.SetIsVisible(true)?;
+        ctrl.SetIsVisible(!matches!(mode, Mode::Progress))?;
         if login {
             CONTROLLER.set(Some(ctrl.clone()));
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -209,14 +209,9 @@ fn played_seconds(wall: f64, delta: f64) -> f64 {
     }
 }
 
-fn prepare_room(ctrl: &ICoreWebView2Controller, web: &ICoreWebView2) -> Result<()> {
+// 第二阶段的基础过滤始终保留。独立查询只用活动页的登录上下文。
+fn filter_assets(web: &ICoreWebView2, progress_only: bool) -> Result<()> {
     unsafe {
-        ctrl.SetBounds(RECT {
-            right: 480,
-            bottom: 270,
-            ..Default::default()
-        })?;
-        // 只在后台直播页过滤装饰资源，登录、账号查询和主界面保持原样。
         let env = web.cast::<ICoreWebView2_2>()?.Environment()?;
         let mut token = 0;
         web.add_WebResourceRequested(
@@ -236,7 +231,15 @@ fn prepare_room(ctrl: &ICoreWebView2Controller, web: &ICoreWebView2) -> Result<(
         ] {
             web.AddWebResourceRequestedFilter(w!("https://*.hdslb.com/*"), kind)?;
         }
-        // 保留直播间主程序和官方播放器，只跳过独立的页脚、皮肤和字体脚本。
+        if progress_only {
+            for kind in [
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+            ] {
+                web.AddWebResourceRequestedFilter(w!("https://*.hdslb.com/*"), kind)?;
+            }
+            return Ok(());
+        }
         for script in [
             w!("https://activity.hdslb.com/blackboard/static/*/footer-v2.min.js*"),
             w!("https://activity.hdslb.com/blackboard/static/*/skin-v2.min.js*"),
@@ -246,6 +249,40 @@ fn prepare_room(ctrl: &ICoreWebView2Controller, web: &ICoreWebView2) -> Result<(
         }
     }
     Ok(())
+}
+
+// 只按明确的界面组件名过滤。数字命名的分块也可能含有平台计时逻辑。
+fn light_scripts(web: &ICoreWebView2, enable: bool) -> Result<()> {
+    let patterns = [
+        "https://*.hdslb.com/*/navbar-v3*.js*",
+        "https://*.hdslb.com/*/level-charge*.js*",
+        "https://*.hdslb.com/*/liveRoomActivityPendant*.js*",
+    ];
+    for pattern in patterns.into_iter().map(HSTRING::from) {
+        unsafe {
+            if enable {
+                web.AddWebResourceRequestedFilter(
+                    &pattern,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+                )?;
+            } else {
+                web.RemoveWebResourceRequestedFilter(
+                    &pattern,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn room_bounds(light: bool) -> RECT {
+    let scale = if light { 20 } else { 30 };
+    RECT {
+        right: 16 * scale,
+        bottom: 9 * scale,
+        ..Default::default()
+    }
 }
 
 fn drive(
@@ -260,13 +297,21 @@ fn drive(
         Mode::Progress => progress::PAGE.to_owned(),
         Mode::Room(id) => format!("https://live.bilibili.com/{id}"),
     };
+    let mut light = std::env::var_os("DST_DROPS_COMPAT").is_none();
     let mut rect = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut rect)?;
         if matches!(mode, Mode::Room(_)) {
-            prepare_room(ctrl, web)?;
+            ctrl.SetBounds(room_bounds(light))?;
+            filter_assets(web, false)?;
+            if light {
+                light_scripts(web, true)?;
+            }
         } else {
             ctrl.SetBounds(rect)?;
+            if matches!(mode, Mode::Progress) {
+                filter_assets(web, true)?;
+            }
         }
         web.Navigate(&HSTRING::from(url))?;
         if SetTimer(Some(hwnd), 1, 1000, None) == 0 {
@@ -390,6 +435,17 @@ fn drive(
                 let hide = !hidden && !keep_visible && seconds >= 15.0;
                 let restore = hidden && since.elapsed().as_secs() >= 6;
                 if hide || restore {
+                    if light {
+                        // WebView 停绘后同时跳过直播页的布局工作，恢复时还原。
+                        let _ = evaluate(
+                            web,
+                            if hide {
+                                "document.body.style.contentVisibility = 'hidden'"
+                            } else {
+                                "document.body.style.removeProperty('content-visibility')"
+                            },
+                        );
+                    }
                     unsafe {
                         ctrl.SetIsVisible(restore)?;
                         if let Ok(view) = web.cast::<ICoreWebView2_19>() {
@@ -403,13 +459,30 @@ fn drive(
                     hidden = hide;
                     keep_visible = restore;
                 }
+                // 网站更新可能让分块脚本成为必需依赖。每个房间最多退回一次。
+                if light && since.elapsed().as_secs() >= 25 {
+                    light_scripts(web, false)?;
+                    unsafe {
+                        ctrl.SetBounds(room_bounds(false))?;
+                        ctrl.SetIsVisible(true)?;
+                        web.Reload()?;
+                    }
+                    light = false;
+                    hidden = false;
+                    previous = None;
+                    since = Instant::now();
+                    if !gui {
+                        println!("播放未推进，已恢复兼容模式");
+                    }
+                    continue;
+                }
                 if since.elapsed().as_secs() >= 60 {
                     return Err("连续 60 秒未检测到视频推进，请检查登录、网络或房间状态".into());
                 }
                 if gui {
                     println!(
                         "{}",
-                        serde_json::json!({"room":id,"elapsed":seconds as u64,"stalled":since.elapsed().as_secs()>=6})
+                        serde_json::json!({"room":id,"elapsed":seconds as u64,"stalled":since.elapsed().as_secs()>=6,"compat":!light})
                     );
                 } else if scheduled && seconds >= next_report {
                     println!("\n本次本地播放约 {:.0} 秒", seconds);

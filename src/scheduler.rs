@@ -159,8 +159,11 @@ impl Schedule {
 pub(crate) struct Player(pub Child);
 
 impl Player {
-    pub fn start(ids: &[String], desktop: bool) -> Result<Self> {
+    pub fn start(ids: &[String], desktop: bool, compat: bool) -> Result<Self> {
         let mut command = Command::new(env::current_exe().map_err(|e| e.to_string())?);
+        if compat {
+            command.env("DST_DROPS_COMPAT", "1");
+        }
         if desktop {
             command.env("DST_DROPS_GUI", "1").stdout(Stdio::piped());
         }
@@ -276,7 +279,7 @@ pub fn monitor(auto: Option<&[String]>) -> Result<()> {
                 }
             } else if at >= retry {
                 println!("\n正在启动后台播放器");
-                player = Some(Player::start(ids, false)?);
+                player = Some(Player::start(ids, false, false)?);
             }
         }
         let action = if phase == Phase::Active && !allowed {

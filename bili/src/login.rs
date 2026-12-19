@@ -9,7 +9,7 @@ use std::{
 
 const PASSPORT: &str = "https://passport.bilibili.com/x/passport-login/web/qrcode/";
 const LIVE: &str = "https://api.live.bilibili.com/";
-pub const UA: &str = "dst-drops-native/0.1";
+pub const UA: &str = concat!("dst-drops-native/", env!("CARGO_PKG_VERSION"));
 pub struct Session(String, String);
 
 fn safe(s: &str) -> bool {

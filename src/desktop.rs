@@ -105,8 +105,8 @@ struct Playback {
 }
 
 impl Playback {
-    fn start(ids: &[String]) -> Result<Self> {
-        let mut child = Player::start(ids, true)?;
+    fn start(ids: &[String], compat: bool) -> Result<Self> {
+        let mut child = Player::start(ids, true, compat)?;
         let output = child.0.stdout.take().ok_or("无法读取播放器状态")?;
         let (tx, reports) = mpsc::channel();
         thread::spawn(move || {
@@ -489,7 +489,8 @@ impl Dashboard {
             } else {
                 &self.ids
             };
-            match Playback::start(ids) {
+            // 无进度自动换房时保留完整业务脚本，手动选房或重新开始后再尝试精简。
+            match Playback::start(ids, self.no_progress_room.is_some()) {
                 Ok(p) => self.playback = Some(p),
                 Err(e) => {
                     self.error = Some(e);
