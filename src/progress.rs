@@ -3,6 +3,8 @@ use serde_json::Value;
 
 pub const PAGE: &str = "https://live.bilibili.com/blackboard/starve-2020-pc.html";
 
+pub(crate) const REWARDS: [(&str, u64); 3] = [("头像", 30), ("背景", 90), ("皮肤", 180)];
+
 pub fn describe(value: &Value) -> Result<String> {
     if value["code"] != 0 {
         return Err("B 站进度查询失败，未获取有效时长".into());
@@ -19,7 +21,7 @@ pub fn describe(value: &Value) -> Result<String> {
         seconds / 60,
         seconds % 60
     )];
-    for (name, minutes) in [("头像", 30_u64), ("背景", 90), ("皮肤", 180)] {
+    for (name, minutes) in REWARDS {
         let left = (minutes * 60).saturating_sub(seconds);
         let state = if left == 0 {
             "时长达标".to_owned()

@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "dst-drops"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "dst-drops-bili",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "dst-drops-bili"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "hmac",
  "md-5",

@@ -5,6 +5,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/dst-drops.ico");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let (resource, status) = if env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc" {
+        println!(
+            r#"cargo:rustc-link-arg-bin=dst-drops=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"#
+        );
+        println!("cargo:rustc-link-arg-bin=dst-drops=/MANIFEST:EMBED");
         let resource = out.join("app.res");
         let status = Command::new("rc.exe")
             .arg("/fo")

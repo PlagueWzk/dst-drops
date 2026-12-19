@@ -19,7 +19,7 @@ use std::{
 enum Event {
     Click(Value),
     Klei(i64, Result<Option<Campaign>>),
-    Account(Option<Value>),
+    Account(i64, Option<Value>),
     Preview(Update),
 }
 
@@ -95,9 +95,9 @@ fn load_directory(tx: &Sender<ListUpdate>) -> Result<()> {
     let anchors = crate::activity_anchors(&data)?;
     let rows = anchors.iter().map(|(id, anchor)| {
         json!({"id":id.to_string(),"name":anchor["nickname"].as_str().unwrap_or("未知主播"),
-               "status":if anchor["live_status"] == 0 || anchor["live_status"] == 2 {"未开播"} else {""}})
+               "status":if anchor["live_status"] == 0 || anchor["live_status"] == 2 {"未开播"} else if anchor["live_status"] == 1 {"开播中"} else {"待核实"}})
     }).collect();
-    // 先显示活动页的原始顺序，再补标题。关闭弹窗后停止发起新请求。
+    // 先按活动页顺序显示房间，再逐个补齐标题和分区。
     if tx.send(ListUpdate::Rooms(Ok(rows))).is_ok() {
         for (i, (id, _)) in anchors.into_iter().enumerate() {
             let data = crate::room_info(id).unwrap_or_default();
@@ -140,6 +140,9 @@ struct Dashboard {
     community_error: bool,
     news_at: i64,
     enabled: bool,
+    auto_stop: bool,
+    completed: bool,
+    login_warning: bool,
     ids: Vec<String>,
     listing: Option<Receiver<ListUpdate>>,
     listings: Vec<Value>,
@@ -200,31 +203,55 @@ impl Dashboard {
         self.retry = 0;
     }
 
+    fn load_rooms(&mut self) {
+        if self.listing.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.listing = Some(rx);
+        self.list_error = None;
+        thread::spawn(move || {
+            if let Err(e) = load_directory(&tx) {
+                let _ = tx.send(ListUpdate::Rooms(Err(e)));
+            }
+        });
+    }
+
+    fn start(&mut self, input: &str) {
+        self.completed = false;
+        self.ids = room_ids(input).unwrap_or_default();
+        self.using_recommendations = self.ids.is_empty() && !input.trim().is_empty();
+        self.enabled = true;
+        self.retry = 0;
+        self.schedule.next = 0;
+        self.schedule.verified = None;
+        self.account = None;
+        self.account_at = 0;
+    }
+
+    fn stop(&mut self) {
+        self.playback = None;
+        self.no_progress_room = None;
+        self.next_room = None;
+        self.switching = None;
+        self.enabled = false;
+        self.using_recommendations = false;
+        self.retry = 0;
+    }
+
     fn click(&mut self, msg: Value) -> Result<()> {
         self.error = None;
         let input = msg["rooms"].as_str().unwrap_or_default();
         match msg["action"].as_str().unwrap_or_default() {
-            "list" if self.listing.is_none() => {
-                let (tx, rx) = mpsc::channel();
-                self.listing = Some(rx);
-                self.list_error = None;
-                thread::spawn(move || {
-                    if let Err(e) = load_directory(&tx) {
-                        let _ = tx.send(ListUpdate::Rooms(Err(e)));
-                    }
-                });
-            }
-            "closeList" => {
-                self.listing = None;
-                self.listings.clear();
-                self.list_error = None;
-            }
             "refresh" => {
+                self.completed = false;
+                self.load_rooms();
                 self.schedule.next = 0;
                 self.account_at = 0;
                 self.news_at = 0;
             }
             "login" if self.login.is_none() && !self.account_busy => {
+                self.completed = false;
                 let (tx, rx) = mpsc::channel();
                 self.login = Some(rx);
                 thread::spawn(move || {
@@ -265,22 +292,22 @@ impl Dashboard {
                     let _ = tx.send((ids, room));
                 });
             }
-            "start" if !self.enabled => {
-                self.ids = room_ids(input).unwrap_or_default();
-                self.using_recommendations = self.ids.is_empty() && !input.trim().is_empty();
-                self.enabled = true;
-                self.retry = 0;
-                self.schedule.next = 0;
-                self.schedule.verified = None;
+            "start"
+                if self.session.is_none()
+                    || self.account.as_ref().is_some_and(|a| a["binding"] == -1) =>
+            {
+                self.login_warning = true;
             }
-            "stop" => {
-                self.no_progress_room = None;
-                self.next_room = None;
-                self.switching = None;
-                self.enabled = false;
-                self.using_recommendations = false;
-                self.retry = 0;
+            "start" if !self.enabled => self.start(input),
+            "start" => self.account_at = 0,
+            "stop" => self.stop(),
+            "autoStopOn" => {
+                self.auto_stop = true;
+                if self.enabled {
+                    self.account_at = 0;
+                }
             }
+            "autoStopOff" => self.auto_stop = false,
             "rules" => open(crate::progress::PAGE)?,
             "rooms" => open("https://link.bilibili.com/p/eden/news#/newsDetail?id=1891")?,
             "binding" => open("https://accounts.klei.com/account/info")?,
@@ -325,10 +352,14 @@ impl Dashboard {
                 self.campaign_error = res.as_ref().err().cloned();
                 self.schedule.update(res, at);
             }
-            Event::Account(data) => {
+            Event::Account(requested_at, data) => {
                 self.account_busy = false;
+                if self.enabled && data.as_ref().is_some_and(|a| a["binding"] == -1) {
+                    self.stop();
+                    self.login_warning = true;
+                }
                 self.account = data;
-                self.account_at = now();
+                self.account_at = requested_at;
             }
             Event::Preview(update) => {
                 self.preview_pending -= 1;
@@ -389,6 +420,31 @@ impl Dashboard {
                 Err(e) => self.error = Some(e),
             }
         }
+        let active = self.schedule.can_play(at);
+        let account_predates_campaign = active
+            && self
+                .schedule
+                .last
+                .as_ref()
+                .is_some_and(|c| self.account_at < c.start);
+        if self.enabled
+            && self.auto_stop
+            && active
+            && !account_predates_campaign
+            && let Some(account) = &self.account
+            && account["binding"] == 1
+            && let Some(seconds) = account["seconds"].as_u64()
+            && crate::progress::REWARDS
+                .iter()
+                .all(|&(_, minutes)| seconds >= minutes * 60)
+        {
+            self.stop();
+            self.completed = true;
+            self.listing = None;
+        }
+        if self.completed {
+            return;
+        }
         if !self.campaign_busy && self.schedule.next <= at {
             self.campaign_busy = true;
             let tx = tx.clone();
@@ -402,16 +458,19 @@ impl Dashboard {
         if let Some(session) = self.session.clone()
             && !self.account_busy
             && self.login.is_none()
-            && (at >= self.account_at + 300 || check_progress)
+            && (at >= self.account_at + 300 || check_progress || account_predates_campaign)
         {
             self.account_busy = true;
             self.account_requested = Some(Instant::now());
             let tx = tx.clone();
             thread::spawn(move || {
-                let _ =
-                    tx.send(Event::Account(session.account().ok().map(
-                        |v| json!({"binding":v["bind_status"],"seconds":v["duration"]}),
-                    )));
+                let _ = tx.send(Event::Account(
+                    at,
+                    session
+                        .account()
+                        .ok()
+                        .map(|v| json!({"binding":v["bind_status"],"seconds":v["duration"]})),
+                ));
             });
         }
         if self.preview_pending == 0 && at >= self.news_at + 3600 {
@@ -423,7 +482,8 @@ impl Dashboard {
             });
         }
         if !self.enabled
-            || !self.schedule.can_play(at)
+            || !active
+            || (self.auto_stop && account_predates_campaign && self.playback.is_none())
             || self.account.as_ref().and_then(|a| a["binding"].as_i64()) != Some(1)
         {
             self.playback = None;
@@ -524,7 +584,7 @@ impl Dashboard {
             "account":self.account,"accountBusy":self.account_busy,"accountAt":self.account_at,
             "login":self.login.is_some(),"steam":notice(Source::Steam),"community":notice(Source::Keylol),
             "steamError":self.steam_error,"communityError":self.community_error,"previewBusy":self.preview_pending>0,
-            "enabled":self.enabled,"ids":self.ids,
+            "enabled":self.enabled,"ids":self.ids,"completed":self.completed,
             "listing":self.listing.is_some(),"listings":self.listings,"listError":self.list_error,
             "checking":self.checking.is_some(),"checkedInput":self.checked_input,"report":self.report,
             "switching":self.switching.is_some(),"usingRecommendations":self.using_recommendations,
@@ -539,6 +599,7 @@ impl Dashboard {
 pub fn run() -> Result<()> {
     let mut ui = Dashboard::default();
     let (tx, rx) = mpsc::channel();
+    ui.load_rooms();
     crate::window::run(move |action, rooms| {
         for event in rx.try_iter() {
             ui.receive(event)
@@ -548,6 +609,7 @@ pub fn run() -> Result<()> {
         }
         ui.tick(&tx);
         let mut view = ui.snapshot();
+        view["loginWarning"] = json!(std::mem::take(&mut ui.login_warning));
         view["status"] = json!(ui.schedule.label(now()).1);
         view["news"] = json!(
             ui.schedule
@@ -563,6 +625,75 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_signed_out_start_warns_without_enabling_playback() {
+        let mut ui = Dashboard::default();
+        for _ in 0..2 {
+            ui.click(json!({"action":"start","rooms":"42"})).unwrap();
+            assert!(std::mem::take(&mut ui.login_warning));
+            assert!(!ui.enabled);
+            assert!(ui.playback.is_none());
+        }
+    }
+
+    #[test]
+    fn auto_stop_requires_current_bound_progress_and_pauses_polling() {
+        let at = now();
+        let mut ui = Dashboard::default();
+        ui.start("42");
+        ui.receive(Event::Klei(
+            at,
+            Ok(Some(Campaign {
+                name: "Current".into(),
+                start: at - 60,
+                end: at + 3600,
+                images: Default::default(),
+            })),
+        ));
+        ui.news_at = at;
+        let (tx, _) = mpsc::channel();
+        let full = json!({"binding":1,"seconds":10800});
+        ui.receive(Event::Account(at, Some(full.clone())));
+        ui.tick(&tx);
+        assert!(ui.enabled);
+        ui.click(json!({"action":"autoStopOn"})).unwrap();
+        ui.receive(Event::Account(at - 120, Some(full.clone())));
+        ui.tick(&tx);
+        assert!(ui.enabled);
+        for account in [
+            None,
+            Some(json!({"binding":0,"seconds":10800})),
+            Some(json!({"binding":1})),
+            Some(json!({"binding":1,"seconds":10799})),
+        ] {
+            ui.receive(Event::Account(at, account));
+            ui.tick(&tx);
+            assert!(ui.enabled && !ui.completed);
+        }
+        let (child, cancelled) = Player::for_stop_test();
+        ui.playback = Some(Playback {
+            child,
+            latest: json!({"room":42,"elapsed":400}),
+            watch: ProgressWatch::default(),
+        });
+        ui.next_room = Some(123);
+        ui.retry = at + 60;
+        ui.receive(Event::Account(at, Some(full)));
+        ui.tick(&tx);
+        assert!(ui.completed && !ui.enabled);
+        assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(ui.next_room.is_none() && ui.playback.is_none());
+        assert_eq!(ui.retry, 0);
+        ui.schedule.next = 0;
+        ui.news_at = 0;
+        ui.tick(&tx);
+        assert!(!ui.campaign_busy && !ui.account_busy && ui.preview_pending == 0);
+        ui.click(json!({"action":"autoStopOff"})).unwrap();
+        ui.start("42");
+        assert!(!ui.auto_stop && !ui.completed && ui.enabled);
+        assert!(ui.account.is_none());
+    }
     #[test]
     fn progress_requires_fifteen_minutes_and_a_fresh_query() {
         let start = Instant::now();
@@ -644,7 +775,7 @@ mod tests {
         let mut ui = Dashboard::default();
         ui.click(json!({"action":"select","rooms":"12"})).unwrap();
         assert!(ui.switching.is_none());
-        ui.click(json!({"action":"start","rooms":"12,34"})).unwrap();
+        ui.start("12,34");
         ui.player_exited(Some(0), 100);
         assert!(!ui.using_recommendations);
         assert_eq!(ui.retry, 0);
@@ -682,8 +813,7 @@ mod tests {
     fn active_campaign_requires_current_binding_even_after_success() {
         let at = now();
         let mut ui = Dashboard::default();
-        ui.click(json!({"action":"start","rooms":"21167793"}))
-            .unwrap();
+        ui.start("21167793");
         ui.receive(Event::Klei(
             at,
             Ok(Some(Campaign {
@@ -696,20 +826,22 @@ mod tests {
         ui.news_at = at;
         let (tx, _) = mpsc::channel();
         for account in [
-            Some(json!({"binding":-1})),
             Some(json!({"binding":0})),
             None,
+            Some(json!({"binding":-1})),
         ] {
-            ui.receive(Event::Account(Some(json!({"binding":1,"seconds":300}))));
+            ui.receive(Event::Account(at, Some(json!({"binding":1,"seconds":300}))));
             ui.retry = at + 60;
             ui.tick(&tx);
             assert_eq!(ui.retry, at + 60);
-            ui.receive(Event::Account(account.clone()));
+            ui.receive(Event::Account(at, account.clone()));
             ui.tick(&tx);
             let view = ui.snapshot();
             assert_eq!(view["account"], json!(account));
             assert_eq!(view["retry"], 0);
-            assert_eq!(view["enabled"], true);
+            let expired = account.as_ref().is_some_and(|a| a["binding"] == -1);
+            assert_eq!(view["enabled"], !expired);
+            assert_eq!(ui.login_warning, expired);
             assert_eq!(view["running"], false);
         }
     }
@@ -718,8 +850,12 @@ mod tests {
     fn past_campaign_does_not_start_desktop_playback() {
         let mut ui = Dashboard::default();
         let at = now();
-        ui.click(json!({"action":"start","rooms":""})).unwrap();
-        ui.receive(Event::Account(Some(json!({"binding":1,"seconds":0}))));
+        ui.start("");
+        ui.click(json!({"action":"autoStopOn"})).unwrap();
+        ui.receive(Event::Account(
+            at,
+            Some(json!({"binding":1,"seconds":10800})),
+        ));
         ui.receive(Event::Klei(
             at,
             Ok(Some(Campaign {
@@ -734,7 +870,8 @@ mod tests {
         ui.tick(&tx);
         let view = ui.snapshot();
         assert_eq!(view["phase"], "Ended");
-        assert_eq!(view["account"]["seconds"], 0);
+        assert_eq!(view["account"]["seconds"], 10800);
+        assert!(!ui.completed);
         assert_eq!(view["running"], false);
         assert_eq!(view["enabled"], true);
     }
@@ -742,12 +879,10 @@ mod tests {
     #[test]
     fn invalid_input_uses_recommendations() {
         let mut ui = Dashboard::default();
-        ui.click(json!({"action":"start","rooms":"12,abc"}))
-            .unwrap();
+        ui.start("12,abc");
         assert!(ui.enabled && ui.using_recommendations);
         ui.click(json!({"action":"stop"})).unwrap();
-        ui.click(json!({"action":"start","rooms":"12， 34"}))
-            .unwrap();
+        ui.start("12， 34");
         assert_eq!(ui.ids, ["12", "34"]);
         assert!(ui.enabled);
         ui.click(json!({"action":"stop"})).unwrap();

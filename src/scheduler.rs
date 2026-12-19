@@ -167,6 +167,17 @@ pub(crate) struct Player {
 }
 
 impl Player {
+    #[cfg(test)]
+    pub(crate) fn for_stop_test() -> (Self, Arc<AtomicBool>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let player = Self {
+            stop: stop.clone(),
+            reports: mpsc::channel().1,
+            done: mpsc::channel().1,
+        };
+        (player, stop)
+    }
+
     pub fn start(ids: &[String], session: Arc<Session>, desktop: bool) -> Self {
         let ids = ids.to_vec();
         let stop = Arc::new(AtomicBool::new(false));
@@ -227,6 +238,9 @@ impl Player {
                 });
                 if let Some(e) = account_error {
                     return Err(e);
+                }
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(());
                 }
                 if received.is_err()
                     && crate::room_info(room).and_then(|d| crate::offline(&d)) == Ok(true)
