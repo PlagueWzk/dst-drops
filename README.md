@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-当前主分支包含原生桌面界面。[已发布的 v1.0](https://github.com/PlagueWzk/dst-drops/releases/tag/v1.0) 只有 `dst-drops-native.exe` 使用原生拉流。体验新版桌面界面请按下方构建说明编译主分支。程序需要 Windows 自带的 PowerShell 和 curl.exe。
+[下载 v1.0 Windows x64 正式版](https://github.com/PlagueWzk/dst-drops/releases/download/v1.0/dst-drops-v1.0-windows-x64.zip)，解压后即可使用。桌面版和命令行版均采用原生拉流。若已下载早期 v1.0，请从托盘退出旧版，重新下载并解压到新目录。程序需要 Windows 自带的 PowerShell 和 curl.exe。
 
 1. 双击 **dst-drops.exe**，查看科雷活动、Steam 和其乐预告。点击「奖励图片」可在默认浏览器查看科雷奖励图。
 2. 点击「扫码登录」，用哔哩哔哩 App 扫码并确认。请先绑定科雷账号。登录仅在当前进程内有效，退出后需重新扫码。程序不读取旧版浏览器数据，不保存登录凭据。
